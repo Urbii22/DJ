@@ -1,0 +1,44 @@
+# Android Studio, Gradle and local SDK configuration
+.idea/
+.gradle/
+.kotlin/
+local.properties
+*.iml
+
+# Generated build and native outputs
+build/
+**/build/
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+captures/
+
+# Packages, binaries and signing material
+*.apk
+*.aab
+*.aar
+*.so
+*.o
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Audio sources and local test media must not be versioned
+*.aac
+*.flac
+*.m4a
+*.mp3
+*.ogg
+*.wav
+
+# External reference repositories and extracted APK workspaces
+/djsugar/
+/mixxx/
+/djsugar-apks/
+/mixxx-apks/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+desktop.ini
