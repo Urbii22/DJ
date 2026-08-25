@@ -2,6 +2,7 @@ package com.diego.dj.feature.library
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,9 +11,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
@@ -43,10 +46,18 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.diego.dj.designsystem.DjDimens
 import com.diego.dj.designsystem.DjPalette
+import com.diego.dj.designsystem.LocalDjLayout
 import com.diego.dj.designsystem.R
 import com.diego.dj.model.DeckId
+import com.diego.dj.model.ImportedStemSet
 import com.diego.dj.model.LibraryTrack
 import com.diego.dj.model.TrackAvailability
+
+private val BPM_COLUMN_WIDTH = 48.dp
+private val KEY_COLUMN_WIDTH = 38.dp
+private val TIME_COLUMN_WIDTH = 52.dp
+private val STATE_COLUMN_WIDTH = 66.dp
+private val LOAD_COLUMN_WIDTH = 96.dp
 
 private data class CompactLibraryTrack(
     val title: String,
@@ -71,9 +82,12 @@ private val CompactTracks = listOf(
 @Composable
 fun CompactLibraryScreen(
     persistedTracks: List<LibraryTrack> = emptyList(),
+    stemSets: List<ImportedStemSet> = emptyList(),
     databaseError: Boolean = false,
     onImport: () -> Unit = {},
+    onImportStems: () -> Unit = {},
     onLoad: (LibraryTrack, DeckId) -> Unit = { _, _ -> },
+    onLoadStems: (ImportedStemSet, DeckId) -> Unit = { _, _ -> },
 ) {
     var query by remember { mutableStateOf("") }
     var selectedPlaylist by remember { mutableStateOf("Techno") }
@@ -86,44 +100,95 @@ fun CompactLibraryScreen(
         query.isBlank() || it.title.contains(query, ignoreCase = true) || it.artist.contains(query, ignoreCase = true) || it.bpm.contains(query) || it.key.contains(query, ignoreCase = true)
     }
 
-    Row(
-        modifier = Modifier.fillMaxSize().padding(DjDimens.pagePadding),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        CompactPlaylistRail(
-            selected = selectedPlaylist,
-            onSelected = { selectedPlaylist = it },
-            modifier = Modifier.width(156.dp).fillMaxHeight(),
-        )
-        Column(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                placeholder = { Text("Buscar título, artista, BPM o clave", style = MaterialTheme.typography.bodyMedium) },
-            )
-            Surface(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                color = DjPalette.surface,
-                shape = RoundedCornerShape(DjDimens.panelRadius),
-                border = androidx.compose.foundation.BorderStroke(1.dp, DjPalette.divider),
-            ) {
-                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp)) {
-                    LibraryHeader(selectedPlaylist = selectedPlaylist, count = visibleTracks.size, onImport = onImport)
-                    if (databaseError) {
-                        Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                            Text("Biblioteca no disponible", style = MaterialTheme.typography.titleMedium)
-                            Text("Puedes volver a importar el audio", color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(LocalDjLayout.current.pagePadding)) {
+        val showRail = showsPlaylistRail(maxWidth.value)
+        val railWidth = playlistRailWidthDp(maxWidth.value).dp
+        val listWidth = if (showRail) maxWidth - railWidth - 6.dp else maxWidth
+        val columns = resolveLibraryColumns(listWidth.value)
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (showRail) {
+                CompactPlaylistRail(
+                    selected = selectedPlaylist,
+                    onSelected = { selectedPlaylist = it },
+                    modifier = Modifier.width(railWidth).fillMaxHeight(),
+                )
+            }
+            Column(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    placeholder = {
+                        Text(
+                            if (columns.showDuration) "Buscar título, artista, BPM o clave" else "Buscar",
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                        )
+                    },
+                )
+                Surface(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    color = DjPalette.surface,
+                    shape = RoundedCornerShape(DjDimens.panelRadius),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, DjPalette.divider),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp)) {
+                        LibraryHeader(
+                            selectedPlaylist = selectedPlaylist,
+                            count = visibleTracks.size,
+                            columns = columns,
+                            onImport = onImport,
+                            onImportStems = onImportStems,
+                        )
+                        if (databaseError) {
+                            Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                Text("Biblioteca no disponible", style = MaterialTheme.typography.titleMedium)
+                                Text("Puedes volver a importar el audio", color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        } else if (visibleTracks.isEmpty()) {
+                            Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                Text("Sin resultados", style = MaterialTheme.typography.titleMedium)
+                                Text("Prueba otra búsqueda", color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        } else {
+                            // La lista se desplaza: cuántas filas caben lo decide el alto real de la
+                            // ventana, no un recorte fijo.
+                            val visibleStemSets = stemSets.filter {
+                                query.isBlank() || it.name.contains(query, ignoreCase = true)
+                            }
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                if (visibleStemSets.isNotEmpty()) {
+                                    item {
+                                        Text(
+                                            "STEMS IMPORTADOS · ${visibleStemSets.size}",
+                                            color = DjPalette.textSecondary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                    items(visibleStemSets.size) { index ->
+                                        StemSetRow(visibleStemSets[index], onLoadStems)
+                                    }
+                                    item {
+                                        Text(
+                                            "PISTAS",
+                                            color = DjPalette.textSecondary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                                items(visibleTracks.size) { index ->
+                                    CompactTrackRow(visibleTracks[index], columns, onLoad)
+                                }
+                            }
                         }
-                    } else if (visibleTracks.isEmpty()) {
-                        Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                            Text("Sin resultados", style = MaterialTheme.typography.titleMedium)
-                            Text("Prueba otra búsqueda", color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    } else {
-                        visibleTracks.take(5).forEach { track -> CompactTrackRow(track, onLoad) }
                     }
                 }
             }
@@ -165,27 +230,61 @@ private fun PlaylistItem(label: String, count: String, icon: ImageVector, select
 }
 
 @Composable
-private fun LibraryHeader(selectedPlaylist: String, count: Int, onImport: () -> Unit) {
+private fun LibraryHeader(
+    selectedPlaylist: String,
+    count: Int,
+    columns: LibraryColumns,
+    onImport: () -> Unit,
+    onImportStems: () -> Unit,
+) {
     Row(modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("$selectedPlaylist · $count visibles", color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-        TextButton(onClick = onImport, modifier = Modifier.height(48.dp)) {
-            Text("IMPORTAR AUDIO", color = DjPalette.deckA, style = MaterialTheme.typography.labelSmall)
+        Text(
+            "$selectedPlaylist · $count visibles",
+            color = DjPalette.textSecondary,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onImport, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(
+                if (columns.showDuration) "IMPORTAR AUDIO" else "IMPORTAR",
+                color = DjPalette.deckA,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
         }
-        Text("BPM", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(48.dp))
-        Text("KEY", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(38.dp))
-        Text("TIME", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(52.dp))
-        Text("STATE", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(66.dp))
-        Text("LOAD", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(96.dp))
+        TextButton(onClick = onImportStems, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(
+                if (columns.showDuration) "IMPORTAR STEMS" else "STEMS",
+                color = DjPalette.deckB,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
+        }
+        if (columns.showBpm) {
+            Text("BPM", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.width(BPM_COLUMN_WIDTH))
+        }
+        if (columns.showKey) {
+            Text("KEY", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.width(KEY_COLUMN_WIDTH))
+        }
+        if (columns.showDuration) {
+            Text("TIME", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.width(TIME_COLUMN_WIDTH))
+        }
+        if (columns.showStatus) {
+            Text("STATE", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.width(STATE_COLUMN_WIDTH))
+        }
+        Text("LOAD", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.width(LOAD_COLUMN_WIDTH))
     }
 }
 
 @Composable
 private fun CompactTrackRow(
     track: CompactLibraryTrack,
+    columns: LibraryColumns,
     onLoad: (LibraryTrack, DeckId) -> Unit,
 ) {
     Column {
-        Row(modifier = Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Image(
                 painter = painterResource(track.cover),
                 contentDescription = "Portada de ${track.title}",
@@ -195,12 +294,25 @@ private fun CompactTrackRow(
             Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(track.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-                Text(track.artist, color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Text(
+                    if (columns.showStatus) track.artist else "${track.artist} · ${track.status}",
+                    color = DjPalette.textSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
             }
-            Text(track.bpm, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(48.dp))
-            Text(track.key, color = track.accent, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(38.dp))
-            Text(track.duration, color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(52.dp))
-            Text(track.status, color = track.accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(66.dp), maxLines = 1)
+            if (columns.showBpm) {
+                Text(track.bpm, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.width(BPM_COLUMN_WIDTH))
+            }
+            if (columns.showKey) {
+                Text(track.key, color = track.accent, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.width(KEY_COLUMN_WIDTH))
+            }
+            if (columns.showDuration) {
+                Text(track.duration, color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.width(TIME_COLUMN_WIDTH))
+            }
+            if (columns.showStatus) {
+                Text(track.status, color = track.accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(STATE_COLUMN_WIDTH), maxLines = 1)
+            }
             track.persisted?.let { persisted ->
                 val enabled = persisted.availability == TrackAvailability.AVAILABLE
                 TextButton(
@@ -220,6 +332,51 @@ private fun CompactTrackRow(
                     Text("B", color = if (enabled) DjPalette.deckB else DjPalette.textMuted)
                 }
             } ?: Spacer(Modifier.width(96.dp))
+        }
+        HorizontalDivider(color = DjPalette.divider.copy(alpha = 0.7f))
+    }
+}
+
+@Composable
+private fun StemSetRow(
+    set: ImportedStemSet,
+    onLoadStems: (ImportedStemSet, DeckId) -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.LibraryMusic,
+                contentDescription = null,
+                tint = DjPalette.deckB,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(set.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                Text(
+                    "4 stems · vocal, drums, bass, music",
+                    color = DjPalette.textSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
+            }
+            TextButton(
+                onClick = { onLoadStems(set, DeckId.A) },
+                modifier = Modifier.size(width = 48.dp, height = 48.dp),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Text("A", color = DjPalette.deckA)
+            }
+            TextButton(
+                onClick = { onLoadStems(set, DeckId.B) },
+                modifier = Modifier.size(width = 48.dp, height = 48.dp),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Text("B", color = DjPalette.deckB)
+            }
         }
         HorizontalDivider(color = DjPalette.divider.copy(alpha = 0.7f))
     }

@@ -15,6 +15,7 @@ import com.diego.dj.common.DjError
 import com.diego.dj.common.DjErrorException
 import com.diego.dj.model.DeckId
 import com.diego.dj.model.SourceFrame
+import com.diego.dj.model.Stem
 import com.diego.dj.model.StemPreset
 import com.diego.dj.model.TrackId
 import com.diego.dj.model.WaveformData
@@ -49,6 +50,7 @@ class NativeAudioEngine(
     private val capabilityState = MutableStateFlow(AudioCapabilities(hasOutput = handle != 0L))
     private val snapshotBuffer = directBuffer(SNAPSHOT_BYTES)
     private val waveformBuffers = arrayOf(directBuffer(WAVEFORM_BYTES), directBuffer(WAVEFORM_BYTES))
+    private val waveformCaches = arrayOf(WaveformCache(), WaveformCache())
     private var nextRequestId = 1L
     private var pollJob: Job? = null
 
@@ -75,26 +77,23 @@ class NativeAudioEngine(
 
     override suspend fun prepare(deck: DeckId, source: EngineSource): Result<PreparedLoad> {
         if (closed.get() || handle == 0L) return Result.failure(DjErrorException(DjError.EngineUnavailable))
-        val original = source as? EngineSource.Original
-            ?: return Result.failure(DjErrorException(DjError.UnsupportedFormat))
-        val descriptor = resolveMedia(original.mediaToken).getOrElse { return Result.failure(it) }
+        return when (source) {
+            is EngineSource.Original -> prepareOriginal(deck, source)
+            is EngineSource.Stems -> prepareStems(deck, source)
+        }
+    }
+
+    private suspend fun prepareOriginal(deck: DeckId, source: EngineSource.Original): Result<PreparedLoad> {
+        val descriptor = resolveMedia(source.mediaToken).getOrElse { return Result.failure(it) }
         try {
             if (!descriptor.seekable) return Result.failure(DjErrorException(DjError.NonSeekableSource))
-            val sourceBuffer = directBuffer(SOURCE_BYTES).apply {
-                putInt(ABI_VERSION)
-                putInt(SOURCE_BYTES)
-                putLong(original.trackId.value)
-                putInt(original.sourceSampleRate ?: 0)
-                putInt(0)
-                rewind()
-            }
             val status = NativeAudioBridge.nativePrepareOriginal(
                 handle = handle,
                 deck = deck.index,
                 fd = descriptor.fileDescriptor.fd,
                 offset = descriptor.offset,
                 length = descriptor.length,
-                source = sourceBuffer,
+                source = sourceWire(source.trackId, source.sourceSampleRate),
             )
             return if (status == STATUS_OK) {
                 Result.success(PreparedLoad(nextRequestId++, deck, source))
@@ -105,6 +104,45 @@ class NativeAudioEngine(
             descriptor.fileDescriptor.close()
         }
     }
+
+    private suspend fun prepareStems(deck: DeckId, source: EngineSource.Stems): Result<PreparedLoad> {
+        val descriptors = ArrayList<NativeMediaDescriptor>(Stem.entries.size)
+        try {
+            for (stem in Stem.entries) {
+                val token = source.mediaTokens.getValue(stem)
+                val descriptor = resolveMedia(token).getOrElse { return Result.failure(it) }
+                descriptors.add(descriptor)
+                if (!descriptor.seekable) {
+                    return Result.failure(DjErrorException(DjError.NonSeekableSource))
+                }
+            }
+            val status = NativeAudioBridge.nativePrepareStems(
+                handle = handle,
+                deck = deck.index,
+                fds = IntArray(descriptors.size) { descriptors[it].fileDescriptor.fd },
+                offsets = LongArray(descriptors.size) { descriptors[it].offset },
+                lengths = LongArray(descriptors.size) { descriptors[it].length },
+                source = sourceWire(source.trackId, source.sourceSampleRate),
+            )
+            return if (status == STATUS_OK) {
+                Result.success(PreparedLoad(nextRequestId++, deck, source))
+            } else {
+                Result.failure(DjErrorException(status.toDjError()))
+            }
+        } finally {
+            descriptors.forEach { runCatching { it.fileDescriptor.close() } }
+        }
+    }
+
+    private fun sourceWire(trackId: TrackId, sourceSampleRate: Int?): ByteBuffer =
+        directBuffer(SOURCE_BYTES).apply {
+            putInt(ABI_VERSION)
+            putInt(SOURCE_BYTES)
+            putLong(trackId.value)
+            putInt(sourceSampleRate ?: 0)
+            putInt(0)
+            rewind()
+        }
 
     override fun commit(prepared: PreparedLoad): CommandReceipt {
         val status = NativeAudioBridge.nativeCommitLoad(handle, prepared.deck.index)
@@ -160,14 +198,36 @@ class NativeAudioEngine(
         val sampleRate = buffer.int.coerceAtLeast(0)
         val state = buffer.int
         val isPlaying = buffer.int != 0
+        val hasStems = buffer.int != 0
+        val presetOrdinal = buffer.int
+        val stemGains = Stem.entries.associateWith { buffer.float.coerceIn(0f, 1f) }
         buffer.int // reserved
+        // La forma de onda es estática una vez el deck está READY: se lee por JNI solo mientras
+        // se analiza (progreso) y una última vez al completarse; después se reusa la instancia
+        // cacheada para que cada snapshot no asigne listas nuevas ni cruce JNI a 30 Hz.
+        val cache = waveformCaches[deck.index]
+        val isReady = state == STATE_READY
         val waveform = if (trackId != 0L && sampleRate > 0 && frameCount > 0L) {
-            readWaveform(deck.index, waveformBuffer, sampleRate, frameCount)
-        } else null
+            val cached = cache.data
+            if (cached != null && cache.trackId == trackId && cache.complete && isReady) {
+                cached
+            } else {
+                readWaveform(deck.index, waveformBuffer, sampleRate, frameCount)?.also {
+                    cache.trackId = trackId
+                    cache.complete = isReady
+                    cache.data = it
+                }
+            }
+        } else {
+            cache.data = null
+            cache.complete = false
+            null
+        }
         return DeckSnapshot(
             deck = deck,
             trackId = trackId.takeIf { it != 0L }?.let(::TrackId),
             isPlaying = isPlaying,
+            preset = StemPreset.entries.getOrElse(presetOrdinal) { StemPreset.ALL },
             sourceFrame = SourceFrame(sourceFrame.coerceAtMost(frameCount)),
             sourceFrameCount = frameCount,
             sourceSampleRate = sampleRate,
@@ -178,6 +238,8 @@ class NativeAudioEngine(
                 STATE_ERROR -> DeckLoadState.ERROR
                 else -> DeckLoadState.EMPTY
             },
+            hasStems = hasStems,
+            stemGains = stemGains,
         )
     }
 
@@ -243,12 +305,37 @@ class NativeAudioEngine(
     private val AudioCommand.presetOrdinal: Int
         get() = (this as? AudioCommand.ApplyStemPreset)?.preset?.ordinal ?: StemPreset.ALL.ordinal
 
-    private val ContinuousParameter.id: Int get() = 1
+    private val ContinuousParameter.id: Int
+        get() = when (this) {
+            ContinuousParameter.CROSS_FADER -> 1
+            ContinuousParameter.DECK_A_GAIN -> 2
+            ContinuousParameter.DECK_A_EQ_LOW -> 3
+            ContinuousParameter.DECK_A_EQ_MID -> 4
+            ContinuousParameter.DECK_A_EQ_HIGH -> 5
+            ContinuousParameter.DECK_B_GAIN -> 6
+            ContinuousParameter.DECK_B_EQ_LOW -> 7
+            ContinuousParameter.DECK_B_EQ_MID -> 8
+            ContinuousParameter.DECK_B_EQ_HIGH -> 9
+            ContinuousParameter.DECK_A_STEM_VOCALS -> 10
+            ContinuousParameter.DECK_A_STEM_DRUMS -> 11
+            ContinuousParameter.DECK_A_STEM_BASS -> 12
+            ContinuousParameter.DECK_A_STEM_OTHER -> 13
+            ContinuousParameter.DECK_B_STEM_VOCALS -> 14
+            ContinuousParameter.DECK_B_STEM_DRUMS -> 15
+            ContinuousParameter.DECK_B_STEM_BASS -> 16
+            ContinuousParameter.DECK_B_STEM_OTHER -> 17
+        }
 
     private fun directBuffer(size: Int): ByteBuffer = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN)
 
+    private class WaveformCache {
+        var trackId: Long = 0L
+        var complete: Boolean = false
+        var data: WaveformData? = null
+    }
+
     private companion object {
-        const val ABI_VERSION = 1
+        const val ABI_VERSION = 2
         const val STATUS_OK = 0
         const val STATUS_INVALID_HANDLE = 1
         const val STATUS_INVALID_ARGUMENT = 2
@@ -267,7 +354,7 @@ class NativeAudioEngine(
         const val COMMAND_PRESET = 5
         const val SOURCE_BYTES = 24
         const val COMMAND_BYTES = 40
-        const val SNAPSHOT_BYTES = 16 + (2 * 40)
+        const val SNAPSHOT_BYTES = 16 + (2 * 64)
         const val WAVEFORM_HEADER_BYTES = 24
         const val MAX_WAVEFORM_LEVELS = 1024
         const val WAVEFORM_BYTES = WAVEFORM_HEADER_BYTES + (MAX_WAVEFORM_LEVELS * 4)

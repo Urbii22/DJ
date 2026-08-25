@@ -44,7 +44,9 @@ class Schema1CompatibilityInstrumentedTest {
                 close()
             }
 
-            val database = Room.databaseBuilder(context, DjDatabase::class.java, databaseName).build()
+            val database = Room.databaseBuilder(context, DjDatabase::class.java, databaseName)
+                .addMigrations(*DjDatabaseMigrations.ALL)
+                .build()
             migrationHelper.closeWhenFinished(database)
 
             val track = runBlocking { database.trackDao().findById(7L)?.toModel() }

@@ -1,5 +1,7 @@
 package com.diego.dj.feature.settings
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,8 +30,13 @@ import com.diego.dj.designsystem.DjPanel
 
 @Composable
 fun SettingsScreen() {
-    Column(modifier = Modifier.fillMaxSize().padding(DjDimens.pagePadding)) {
-        DjPanel(modifier = Modifier.fillMaxSize(), borderColor = DjPalette.deckA.copy(alpha = 0.28f)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(DjDimens.pagePadding),
+    ) {
+        DjPanel(modifier = Modifier.fillMaxWidth(), borderColor = DjPalette.deckA.copy(alpha = 0.28f)) {
             Text("AUDIO ROUTE", style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.height(10.dp))
             SettingLine(Icons.Filled.Headphones, "Active output", "No confirmed route", DjPalette.warning)

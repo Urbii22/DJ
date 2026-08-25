@@ -350,6 +350,12 @@ Aceptación verificable:
 
 **Objetivo:** añadir color de mezcla sin romper realtime.
 
+**Estado 2026-08-25:** iniciado. DJ EQ LOW/MID/HIGH con kill y trim por deck implementado
+end-to-end (DSP one-pole complementario en el engine, parámetros continuos 2..9 vía JNI,
+mapeo control→ganancia testeado en JVM, knobs del mixer conectados; ver ADR-0004). Pendiente:
+tests C++ host de respuesta de filtro, medición p99/peak en dispositivo mínimo, Filter/Echo
+y pantallas FX.
+
 Tareas:
 
 - DJ EQ LOW/MID/HIGH con kill definido.

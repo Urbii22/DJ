@@ -2,6 +2,7 @@ package com.diego.dj.audio.api
 
 import com.diego.dj.common.DjError
 import com.diego.dj.model.DeckId
+import com.diego.dj.model.Stem
 import com.diego.dj.model.StemPreset
 import com.diego.dj.model.SourceFrame
 import com.diego.dj.model.TrackId
@@ -17,6 +18,23 @@ sealed interface EngineSource {
         val mediaToken: String,
         val sourceSampleRate: Int?,
     ) : EngineSource
+
+    /**
+     * Set de cuatro stems sample-locked generados fuera del dispositivo. Los cuatro tokens deben
+     * resolver a fuentes seekables con el mismo sample rate; el engine valida la alineación de
+     * frame count antes de aceptar la carga.
+     */
+    data class Stems(
+        override val trackId: TrackId,
+        val mediaTokens: Map<Stem, String>,
+        val sourceSampleRate: Int?,
+    ) : EngineSource {
+        init {
+            require(mediaTokens.keys == Stem.entries.toSet()) {
+                "A stems source requires exactly one token per stem"
+            }
+        }
+    }
 }
 
 sealed interface AudioCommand {
@@ -41,8 +59,44 @@ sealed interface AudioCommand {
     ) : AudioCommand
 }
 
+/**
+ * Parámetros continuos coalescibles. [CROSS_FADER] recibe posición normalizada 0..1; el resto
+ * recibe ganancia lineal (0 = kill/silencio, 1 = unidad) acotada por el engine.
+ */
 enum class ContinuousParameter {
     CROSS_FADER,
+    DECK_A_GAIN,
+    DECK_A_EQ_LOW,
+    DECK_A_EQ_MID,
+    DECK_A_EQ_HIGH,
+    DECK_B_GAIN,
+    DECK_B_EQ_LOW,
+    DECK_B_EQ_MID,
+    DECK_B_EQ_HIGH,
+    DECK_A_STEM_VOCALS,
+    DECK_A_STEM_DRUMS,
+    DECK_A_STEM_BASS,
+    DECK_A_STEM_OTHER,
+    DECK_B_STEM_VOCALS,
+    DECK_B_STEM_DRUMS,
+    DECK_B_STEM_BASS,
+    DECK_B_STEM_OTHER,
+}
+
+/** Parámetro de ganancia (lineal 0..1) para un stem concreto de un deck. */
+fun stemGainParameter(deck: DeckId, stem: Stem): ContinuousParameter = when (deck) {
+    DeckId.A -> when (stem) {
+        Stem.VOCALS -> ContinuousParameter.DECK_A_STEM_VOCALS
+        Stem.DRUMS -> ContinuousParameter.DECK_A_STEM_DRUMS
+        Stem.BASS -> ContinuousParameter.DECK_A_STEM_BASS
+        Stem.OTHER -> ContinuousParameter.DECK_A_STEM_OTHER
+    }
+    DeckId.B -> when (stem) {
+        Stem.VOCALS -> ContinuousParameter.DECK_B_STEM_VOCALS
+        Stem.DRUMS -> ContinuousParameter.DECK_B_STEM_DRUMS
+        Stem.BASS -> ContinuousParameter.DECK_B_STEM_BASS
+        Stem.OTHER -> ContinuousParameter.DECK_B_STEM_OTHER
+    }
 }
 
 enum class DeckLoadState {
@@ -70,7 +124,15 @@ data class DeckSnapshot(
     val sourceSampleRate: Int = 0,
     val waveform: WaveformData? = null,
     val loadState: DeckLoadState = DeckLoadState.EMPTY,
-)
+    /** true si la fuente activa es un set de cuatro stems; los presets y ganancias por stem suenan. */
+    val hasStems: Boolean = false,
+    /** Ganancia objetivo confirmada por el engine para cada stem (lineal 0..1). */
+    val stemGains: Map<Stem, Float> = DEFAULT_STEM_GAINS,
+) {
+    companion object {
+        val DEFAULT_STEM_GAINS: Map<Stem, Float> = Stem.entries.associateWith { 1f }
+    }
+}
 
 data class EngineSnapshot(
     val deckA: DeckSnapshot = DeckSnapshot(DeckId.A),

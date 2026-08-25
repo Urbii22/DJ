@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,9 +29,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -38,6 +40,8 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -52,12 +56,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
@@ -67,6 +76,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
@@ -75,15 +88,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.diego.dj.audio.api.EngineSnapshot
 import com.diego.dj.designsystem.DjDimens
 import com.diego.dj.designsystem.DjPalette
 import com.diego.dj.designsystem.DjPanel
+import com.diego.dj.designsystem.LocalDjLayout
 import com.diego.dj.designsystem.R
 import com.diego.dj.model.DeckId
 import com.diego.dj.model.SourceFrame
 import com.diego.dj.model.StemPreset
 import com.diego.dj.model.TrackId
 import com.diego.dj.model.WaveformData
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 data class MixerTrackMetadata(
     val title: String,
@@ -147,6 +164,8 @@ private data class ExpandedMixerControl(
 fun MixerScreen(
     viewModel: MixerViewModel,
     metadataByTrackId: Map<TrackId, MixerTrackMetadata> = emptyMap(),
+    trackOptions: List<MixerTrackOption> = emptyList(),
+    onLoadTrack: (DeckId, MixerTrackOption) -> Unit = { _, _ -> },
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var expandedControl by remember { mutableStateOf<ExpandedMixerControl?>(null) }
@@ -154,38 +173,51 @@ fun MixerScreen(
     Surface(modifier = Modifier.fillMaxSize(), color = DjPalette.background) {
         Box(modifier = Modifier.fillMaxSize()) {
             androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val fontScale = LocalDensity.current.fontScale
+                val pagePadding = LocalDjLayout.current.pagePadding
                 val windowMode = resolveMixerWindowMode(maxWidth.value, maxHeight.value)
-                val ultraCompact = maxHeight < 380.dp
+                val innerWidth = (maxWidth - pagePadding * 2).coerceAtLeast(0.dp)
+                val innerHeight = (maxHeight - pagePadding * 2).coerceAtLeast(0.dp)
                 when (windowMode) {
                     MixerWindowMode.COMPACT_SINGLE -> {
                         var selectedDeck by remember { mutableStateOf(DeckId.A) }
+                        val deckHeight = innerHeight - SELECTOR_HEIGHT - CROSSFADER_HEIGHT - SECTION_SPACING * 2
+                        val metrics = resolveMixerDeckMetrics(deckHeight.value, innerWidth.value, fontScale)
                         Column(
-                            modifier = Modifier.fillMaxSize().padding(DjDimens.pagePadding),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.fillMaxSize().padding(pagePadding),
+                            verticalArrangement = Arrangement.spacedBy(SECTION_SPACING),
                         ) {
                             SingleDeckSelector(selectedDeck = selectedDeck, onSelected = { selectedDeck = it })
-                                CompactDeckPanel(
-                                    deck = selectedDeck,
-                                    state = uiState,
-                                    viewModel = viewModel,
-                                    metadataByTrackId = metadataByTrackId,
-                                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                                ultraCompact = ultraCompact,
+                            CompactDeckPanel(
+                                deck = selectedDeck,
+                                state = uiState,
+                                viewModel = viewModel,
+                                metadataByTrackId = metadataByTrackId,
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                metrics = metrics,
+                                trackOptions = trackOptions,
+                                onLoadTrack = onLoadTrack,
                             ) { control ->
                                 expandedControl = ExpandedMixerControl(selectedDeck, control)
                             }
                             Crossfader(
                                 value = uiState.snapshot.crossfader,
                                 onValueChange = viewModel::setCrossfader,
-                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                                modifier = Modifier.fillMaxWidth().height(CROSSFADER_HEIGHT),
                             )
                         }
                     }
                     MixerWindowMode.COMPACT_DUAL -> {
-                        Column(modifier = Modifier.fillMaxSize().padding(DjDimens.pagePadding)) {
+                        val deckHeight = innerHeight - CROSSFADER_HEIGHT - SECTION_SPACING
+                        val deckWidth = (innerWidth - SECTION_SPACING) / 2
+                        val metrics = resolveMixerDeckMetrics(deckHeight.value, deckWidth.value, fontScale)
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(pagePadding),
+                            verticalArrangement = Arrangement.spacedBy(SECTION_SPACING),
+                        ) {
                             Row(
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(SECTION_SPACING),
                             ) {
                                 CompactDeckPanel(
                                     deck = DeckId.A,
@@ -193,7 +225,9 @@ fun MixerScreen(
                                     viewModel = viewModel,
                                     metadataByTrackId = metadataByTrackId,
                                     modifier = Modifier.weight(1f),
-                                    ultraCompact = ultraCompact,
+                                    metrics = metrics,
+                                    trackOptions = trackOptions,
+                                    onLoadTrack = onLoadTrack,
                                 ) { control ->
                                     expandedControl = ExpandedMixerControl(DeckId.A, control)
                                 }
@@ -203,7 +237,9 @@ fun MixerScreen(
                                     viewModel = viewModel,
                                     metadataByTrackId = metadataByTrackId,
                                     modifier = Modifier.weight(1f),
-                                    ultraCompact = ultraCompact,
+                                    metrics = metrics,
+                                    trackOptions = trackOptions,
+                                    onLoadTrack = onLoadTrack,
                                 ) { control ->
                                     expandedControl = ExpandedMixerControl(DeckId.B, control)
                                 }
@@ -211,7 +247,7 @@ fun MixerScreen(
                             Crossfader(
                                 value = uiState.snapshot.crossfader,
                                 onValueChange = viewModel::setCrossfader,
-                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                                modifier = Modifier.fillMaxWidth().height(CROSSFADER_HEIGHT),
                             )
                         }
                     }
@@ -219,21 +255,34 @@ fun MixerScreen(
                     MixerWindowMode.EXPANDED,
                     -> {
                         val showEqualizer = windowMode == MixerWindowMode.EXPANDED
-                        Column(modifier = Modifier.fillMaxSize().padding(DjDimens.pagePadding)) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(pagePadding),
+                            verticalArrangement = Arrangement.spacedBy(SECTION_SPACING),
+                        ) {
                             Row(
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                DeckPanel(DeckId.A, uiState, viewModel, metadataByTrackId, Modifier.weight(1f))
-                                DeckPanel(DeckId.B, uiState, viewModel, metadataByTrackId, Modifier.weight(1f))
+                                DeckPanel(DeckId.A, uiState, viewModel, metadataByTrackId, Modifier.weight(1f), trackOptions, onLoadTrack) { control ->
+                                    expandedControl = ExpandedMixerControl(DeckId.A, control)
+                                }
+                                DeckPanel(DeckId.B, uiState, viewModel, metadataByTrackId, Modifier.weight(1f), trackOptions, onLoadTrack) { control ->
+                                    expandedControl = ExpandedMixerControl(DeckId.B, control)
+                                }
                                 if (showEqualizer) {
-                                    EqualizerPreview(Modifier.widthIn(min = 260.dp, max = 330.dp).fillMaxHeight())
+                                    EqualizerPreview(
+                                        Modifier
+                                            .widthIn(min = 220.dp, max = 330.dp)
+                                            .weight(EQUALIZER_WEIGHT)
+                                            .fillMaxHeight(),
+                                        onResetDecks = viewModel::resetDeckControls,
+                                    )
                                 }
                             }
                             Crossfader(
                                 value = uiState.snapshot.crossfader,
                                 onValueChange = viewModel::setCrossfader,
-                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                                modifier = Modifier.fillMaxWidth().height(CROSSFADER_HEIGHT),
                             )
                         }
                     }
@@ -261,6 +310,9 @@ private fun DeckPanel(
     viewModel: MixerViewModel,
     metadataByTrackId: Map<TrackId, MixerTrackMetadata>,
     modifier: Modifier = Modifier,
+    trackOptions: List<MixerTrackOption> = emptyList(),
+    onLoadTrack: (DeckId, MixerTrackOption) -> Unit = { _, _ -> },
+    onExpandControl: (MixerControl) -> Unit = {},
 ) {
     val design = if (deck == DeckId.A) DeckA else DeckB
     val snapshot = state.snapshot.deck(deck)
@@ -285,7 +337,10 @@ private fun DeckPanel(
                 )
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(
-                    onClick = { /* Sync is capability-gated until the engine milestone. */ },
+                    // Sync queda deshabilitado hasta el hito de beatgrid/sync (M10-M11): sin
+                    // tiempo musical verificable no se activa sync (regla del proyecto).
+                    onClick = { },
+                    enabled = false,
                     modifier = Modifier.height(34.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = design.accent),
                     border = androidx.compose.foundation.BorderStroke(1.dp, design.accent.copy(alpha = 0.7f)),
@@ -320,12 +375,18 @@ private fun DeckPanel(
                         }
                     }
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                    Text(artist ?: "Audio importado", color = DjPalette.textSecondary, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-                    Spacer(Modifier.height(5.dp))
-                    Text("$key · ${if (snapshot.isPlaying) "PLAYING" else "READY"}", color = design.accent, style = MaterialTheme.typography.labelSmall)
-                }
+                DeckTrackHeadline(
+                    deck = deck,
+                    title = title,
+                    artist = artist ?: "Audio importado",
+                    statusText = "$key · ${if (snapshot.isPlaying) "PLAYING" else "READY"}",
+                    accent = design.accent,
+                    options = trackOptions,
+                    titleStyle = MaterialTheme.typography.titleMedium,
+                    detailStyle = MaterialTheme.typography.bodyMedium,
+                    onSelectTrack = { option -> onLoadTrack(deck, option) },
+                    modifier = Modifier.weight(1f),
+                )
                 Column(horizontalAlignment = Alignment.End) {
                     Text(bpm, style = MaterialTheme.typography.headlineSmall)
                     Text("BPM", color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
@@ -336,15 +397,16 @@ private fun DeckPanel(
                 modifier = Modifier.fillMaxWidth().height(72.dp),
                 accent = design.accent,
                 phase = design.phase,
+                deck = deck,
+                positions = viewModel.positions,
                 isPlaying = snapshot.isPlaying,
-                sourceFrame = snapshot.sourceFrame,
                 sourceFrameCount = snapshot.sourceFrameCount,
                 waveform = snapshot.waveform,
                 onSeek = { viewModel.seek(deck, it) },
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(formatElapsed(snapshot, design.elapsed), color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
-                Text(formatRemaining(snapshot, design.remaining), color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
+                DeckPositionText(viewModel.positions, deck, design.elapsed, remaining = false)
+                DeckPositionText(viewModel.positions, deck, design.remaining, remaining = true)
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -372,14 +434,17 @@ private fun DeckPanel(
                 ) { Text("CUE", style = MaterialTheme.typography.labelSmall) }
                 Spacer(Modifier.weight(1f))
                 Text("LOOP", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall)
-                listOf("4", "8", "16").forEachIndexed { index, beats ->
+                // Los loops por beats requieren beatgrid y soporte sample-accurate del engine
+                // (hito M14): hasta entonces se muestran deshabilitados, sin selección fingida.
+                listOf("4", "8", "16").forEach { beats ->
                     FilterChip(
-                        selected = index == 0,
+                        selected = false,
+                        enabled = false,
                         onClick = { },
                         label = { Text(beats, style = MaterialTheme.typography.labelSmall) },
-                        leadingIcon = if (index == 0) {
-                            { Icon(Icons.Filled.Loop, contentDescription = null, modifier = Modifier.size(13.dp)) }
-                        } else null,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Loop de $beats beats, disponible tras el análisis de beatgrid"
+                        },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = design.accent.copy(alpha = 0.22f),
                             selectedLabelColor = design.accent,
@@ -389,16 +454,131 @@ private fun DeckPanel(
             }
 
             androidx.compose.material3.HorizontalDivider(color = DjPalette.divider)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                Knob("LOW", 0.58f, design.accent)
-                Knob("MID", 0.47f, design.accent)
-                Knob("HIGH", 0.67f, design.accent)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MixerControl.entries.forEach { control ->
+                    InteractiveMiniKnob(
+                        deck = deck,
+                        control = control,
+                        value = state.controls.deck(deck).value(control),
+                        accent = design.accent,
+                        modifier = Modifier.weight(1f),
+                        height = DECK_PANEL_KNOB_HEIGHT,
+                        onValueChange = { value -> viewModel.setDeckControl(deck, control, value) },
+                        onExpand = { onExpandControl(control) },
+                    )
+                }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StemButton("VOCAL", Icons.Filled.Mic, selectedPreset == StemPreset.ACAPELLA, design.accent) { viewModel.applyPreset(deck, StemPreset.ACAPELLA) }
                 StemButton("BASS", Icons.Filled.GraphicEq, selectedPreset == StemPreset.RHYTHM, design.accent) { viewModel.applyPreset(deck, StemPreset.RHYTHM) }
                 StemButton("DRUMS", Icons.Filled.Tune, selectedPreset == StemPreset.DRUMS, design.accent) { viewModel.applyPreset(deck, StemPreset.DRUMS) }
                 StemButton("MUSIC", Icons.Filled.MusicNote, selectedPreset == StemPreset.INSTRUMENTAL, design.accent) { viewModel.applyPreset(deck, StemPreset.INSTRUMENTAL) }
+            }
+        }
+    }
+}
+
+/**
+ * Identidad de la pista cargada y, al tocarla, el selector de biblioteca del deck. La misma accion
+ * sigue existiendo en LIBRARY con botones A/B: aqui es un atajo visible, nunca la unica via.
+ */
+@Composable
+private fun DeckTrackHeadline(
+    deck: DeckId,
+    title: String,
+    artist: String,
+    statusText: String?,
+    accent: Color,
+    options: List<MixerTrackOption>,
+    titleStyle: TextStyle,
+    detailStyle: TextStyle,
+    onSelectTrack: (MixerTrackOption) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = true }
+                .semantics {
+                    contentDescription = "Pista del deck ${deck.name}: $title. Tocar para elegir otra pista"
+                    role = Role.Button
+                },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title,
+                    style = titleStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Icon(
+                    Icons.Filled.ArrowDropDown,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(TRACK_MENU_ICON_SIZE),
+                )
+            }
+            Text(artist, color = DjPalette.textSecondary, style = detailStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (statusText != null) {
+                Text(statusText, color = accent, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+        }
+
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (options.isEmpty()) {
+                DropdownMenuItem(
+                    enabled = false,
+                    text = {
+                        Column {
+                            Text("Sin pistas importadas", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Importa audio desde LIBRARY",
+                                color = DjPalette.textSecondary,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    },
+                    onClick = { },
+                )
+            } else {
+                options.forEach { option ->
+                    val detail = listOfNotNull(option.artist?.takeIf(String::isNotBlank), option.stateLabel)
+                        .joinToString(" · ")
+                        .ifBlank { "Audio importado" }
+                    DropdownMenuItem(
+                        enabled = option.available,
+                        text = {
+                            Column {
+                                Text(
+                                    option.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    detail,
+                                    color = if (option.available) DjPalette.textSecondary else DjPalette.warning,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .widthIn(max = TRACK_MENU_MAX_WIDTH)
+                            .semantics {
+                                contentDescription = "${option.title}. $detail. Cargar en deck ${deck.name}"
+                            },
+                        onClick = {
+                            expanded = false
+                            onSelectTrack(option)
+                        },
+                    )
+                }
             }
         }
     }
@@ -431,7 +611,9 @@ private fun CompactDeckPanel(
     viewModel: MixerViewModel,
     metadataByTrackId: Map<TrackId, MixerTrackMetadata>,
     modifier: Modifier = Modifier,
-    ultraCompact: Boolean = false,
+    metrics: MixerDeckMetrics,
+    trackOptions: List<MixerTrackOption> = emptyList(),
+    onLoadTrack: (DeckId, MixerTrackOption) -> Unit = { _, _ -> },
     onExpandControl: (MixerControl) -> Unit,
 ) {
     val design = if (deck == DeckId.A) DeckA else DeckB
@@ -445,6 +627,16 @@ private fun CompactDeckPanel(
     val selectedPreset = snapshot.preset
     val controls = state.controls.deck(deck)
 
+    // La tercera línea sólo cabe si la fila crece al mismo ritmo que el texto del sistema.
+    val showStatusLine = metrics.trackRowHeight.value >=
+        TRACK_STATUS_LINE_MIN_HEIGHT.value * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val syncHeight = metrics.headerHeight.coerceAtMost(SYNC_BUTTON_MAX_HEIGHT)
+    val scrollModifier = if (metrics.requiresScroll) {
+        Modifier.verticalScroll(rememberScrollState())
+    } else {
+        Modifier
+    }
+
     Surface(
         modifier = modifier.fillMaxHeight(),
         color = DjPalette.surface,
@@ -452,74 +644,123 @@ private fun CompactDeckPanel(
         border = androidx.compose.foundation.BorderStroke(1.dp, design.accent.copy(alpha = 0.32f)),
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = if (ultraCompact) 4.dp else 6.dp, vertical = if (ultraCompact) 2.dp else 4.dp),
-            verticalArrangement = Arrangement.spacedBy(if (ultraCompact) 0.dp else 3.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(scrollModifier)
+                .padding(horizontal = metrics.horizontalPadding, vertical = metrics.verticalPadding),
+            verticalArrangement = Arrangement.spacedBy(metrics.itemSpacing),
         ) {
-            Row(modifier = Modifier.fillMaxWidth().height(if (ultraCompact) 20.dp else 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("DECK ${deck.name}", color = design.accent, style = MaterialTheme.typography.labelLarge)
+            Row(modifier = Modifier.fillMaxWidth().height(metrics.headerHeight), verticalAlignment = Alignment.CenterVertically) {
+                Text("DECK ${deck.name}", color = design.accent, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(
                     onClick = { },
                     enabled = false,
-                    modifier = Modifier.height(if (ultraCompact) 20.dp else 24.dp),
+                    modifier = Modifier.height(syncHeight),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = design.accent),
                     border = androidx.compose.foundation.BorderStroke(1.dp, design.accent.copy(alpha = 0.7f)),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
                 ) {
                     Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(11.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text("SYNC", style = MaterialTheme.typography.labelSmall)
+                    Text("SYNC", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
             }
-            Row(modifier = Modifier.fillMaxWidth().height(if (ultraCompact) 32.dp else 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(metrics.trackRowHeight),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (loadedTrack == null) {
                     Image(
                         painter = painterResource(design.cover),
                         contentDescription = "Portada de $title",
-                        modifier = Modifier.size(if (ultraCompact) 32.dp else 40.dp).clip(RoundedCornerShape(4.dp)),
+                        modifier = Modifier.size(metrics.coverSize).clip(RoundedCornerShape(4.dp)),
                         contentScale = ContentScale.Crop,
                     )
                 } else {
                     Surface(
-                        modifier = Modifier.size(if (ultraCompact) 32.dp else 40.dp),
+                        modifier = Modifier.size(metrics.coverSize),
                         color = design.accent.copy(alpha = 0.16f),
                         shape = RoundedCornerShape(4.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.MusicNote, contentDescription = "Audio importado: $title", tint = design.accent, modifier = Modifier.size(if (ultraCompact) 17.dp else 22.dp))
+                            Icon(
+                                Icons.Filled.MusicNote,
+                                contentDescription = "Audio importado: $title",
+                                tint = design.accent,
+                                modifier = Modifier.size(metrics.coverSize * COVER_ICON_RATIO),
+                            )
                         }
                     }
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                    Text(artist ?: "Audio importado", color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                    Text("$key · ${if (snapshot.isPlaying) "PLAYING" else "READY"}", color = design.accent, style = MaterialTheme.typography.labelSmall)
-                }
+                DeckTrackHeadline(
+                    deck = deck,
+                    title = title,
+                    artist = artist ?: "Audio importado",
+                    statusText = if (showStatusLine) {
+                        "$key · ${if (snapshot.isPlaying) "PLAYING" else "READY"}"
+                    } else {
+                        null
+                    },
+                    accent = design.accent,
+                    options = trackOptions,
+                    titleStyle = MaterialTheme.typography.labelLarge,
+                    detailStyle = MaterialTheme.typography.labelSmall,
+                    onSelectTrack = { option -> onLoadTrack(deck, option) },
+                    modifier = Modifier.weight(1f),
+                )
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(bpm, style = MaterialTheme.typography.labelLarge)
-                    Text("BPM · $pitch", color = design.accent, style = MaterialTheme.typography.labelSmall, fontSize = 7.sp)
+                    Text(bpm, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    Text(
+                        "BPM · $pitch",
+                        color = design.accent,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
                 }
             }
             Waveform(
-                modifier = Modifier.fillMaxWidth().height(if (ultraCompact) 30.dp else 42.dp),
+                modifier = if (metrics.waveformFlexible) {
+                    Modifier.fillMaxWidth().weight(1f)
+                } else {
+                    Modifier.fillMaxWidth().height(metrics.waveformHeight)
+                },
                 accent = design.accent,
                 phase = design.phase,
+                deck = deck,
+                positions = viewModel.positions,
                 isPlaying = snapshot.isPlaying,
-                sourceFrame = snapshot.sourceFrame,
                 sourceFrameCount = snapshot.sourceFrameCount,
                 waveform = snapshot.waveform,
                 onSeek = { viewModel.seek(deck, it) },
             )
-            Row(modifier = Modifier.fillMaxWidth().height(if (ultraCompact) 10.dp else 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(formatElapsed(snapshot, design.elapsed), color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
-                Text("$key  •  ${formatRemaining(snapshot, design.remaining)}", color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
+            if (metrics.showTimeRow) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(metrics.timeRowHeight),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    DeckPositionText(viewModel.positions, deck, design.elapsed, remaining = false)
+                    DeckPositionText(
+                        viewModel.positions,
+                        deck,
+                        design.remaining,
+                        remaining = true,
+                        prefix = "$key  •  ",
+                    )
+                }
             }
-            Row(modifier = Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(metrics.controlRowHeight),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 CompactTransportButton(
                     label = if (snapshot.isPlaying) "PAUSE" else "PLAY",
                     icon = if (snapshot.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     accent = design.accent,
                     contentDescription = if (snapshot.isPlaying) "Pausar deck ${deck.name}" else "Reproducir deck ${deck.name}",
+                    modifier = Modifier.weight(1f),
                     onClick = { viewModel.playPause(deck) },
                 )
                 CompactTransportButton(
@@ -527,43 +768,68 @@ private fun CompactDeckPanel(
                     icon = null,
                     accent = design.accent,
                     contentDescription = "Cue deck ${deck.name}, volver al inicio",
+                    modifier = Modifier.weight(1f),
                     onClick = { viewModel.cue(deck) },
                 )
-                Spacer(Modifier.weight(1f))
-                Text("LOOP", color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, fontSize = 7.sp)
-                listOf("4", "8", "16").forEach { beats ->
-                    Surface(
-                        modifier = Modifier.size(width = 28.dp, height = 28.dp),
-                        color = DjPalette.background,
-                        shape = RoundedCornerShape(4.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, DjPalette.divider),
+                if (metrics.showLoopChips) {
+                    Row(
+                        modifier = Modifier.weight(1.2f),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(beats, color = DjPalette.textMuted, style = MaterialTheme.typography.labelSmall, fontSize = 8.sp)
+                        Text(
+                            "LOOP",
+                            color = DjPalette.textMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        listOf("4", "8", "16").forEach { beats ->
+                            Surface(
+                                modifier = Modifier.size(LOOP_CHIP_SIZE),
+                                color = DjPalette.background,
+                                shape = RoundedCornerShape(4.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, DjPalette.divider),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        beats,
+                                        color = DjPalette.textMuted,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
             Row(
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(metrics.controlRowHeight),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MixerControl.entries.forEach { control ->
                     InteractiveMiniKnob(
-                        label = control.name,
+                        deck = deck,
+                        control = control,
                         value = controls.value(control),
                         accent = design.accent,
                         modifier = Modifier.weight(1f),
+                        height = metrics.controlRowHeight,
                         onValueChange = { value -> viewModel.setDeckControl(deck, control, value) },
                         onExpand = { onExpandControl(control) },
                     )
                 }
             }
-            Row(modifier = Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                CompactStemButton("VOC", Icons.Filled.Mic, selectedPreset == StemPreset.ACAPELLA, design.accent) { viewModel.applyPreset(deck, StemPreset.ACAPELLA) }
-                CompactStemButton("DRM", Icons.Filled.Tune, selectedPreset == StemPreset.DRUMS, design.accent) { viewModel.applyPreset(deck, StemPreset.DRUMS) }
-                CompactStemButton("BAS", Icons.Filled.GraphicEq, selectedPreset == StemPreset.RHYTHM, design.accent) { viewModel.applyPreset(deck, StemPreset.RHYTHM) }
-                CompactStemButton("MUS", Icons.Filled.MusicNote, selectedPreset == StemPreset.INSTRUMENTAL, design.accent) { viewModel.applyPreset(deck, StemPreset.INSTRUMENTAL) }
+            Row(
+                modifier = Modifier.fillMaxWidth().height(metrics.controlRowHeight),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CompactStemButton("VOC", Icons.Filled.Mic, selectedPreset == StemPreset.ACAPELLA, design.accent, Modifier.weight(1f)) { viewModel.applyPreset(deck, StemPreset.ACAPELLA) }
+                CompactStemButton("DRM", Icons.Filled.Tune, selectedPreset == StemPreset.DRUMS, design.accent, Modifier.weight(1f)) { viewModel.applyPreset(deck, StemPreset.DRUMS) }
+                CompactStemButton("BAS", Icons.Filled.GraphicEq, selectedPreset == StemPreset.RHYTHM, design.accent, Modifier.weight(1f)) { viewModel.applyPreset(deck, StemPreset.RHYTHM) }
+                CompactStemButton("MUS", Icons.Filled.MusicNote, selectedPreset == StemPreset.INSTRUMENTAL, design.accent, Modifier.weight(1f)) { viewModel.applyPreset(deck, StemPreset.INSTRUMENTAL) }
             }
         }
     }
@@ -575,19 +841,20 @@ private fun CompactTransportButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector?,
     accent: Color,
     contentDescription: String,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .height(48.dp)
-            .width(70.dp)
+            .widthIn(min = 48.dp)
             .clickable(enabled = enabled, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.width(64.dp).height(30.dp),
+            modifier = Modifier.fillMaxWidth().height(30.dp),
             color = if (enabled) accent.copy(alpha = 0.18f) else DjPalette.background,
             shape = RoundedCornerShape(5.dp),
             border = androidx.compose.foundation.BorderStroke(
@@ -607,7 +874,7 @@ private fun CompactTransportButton(
                     label,
                     color = if (enabled) accent else DjPalette.textMuted,
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 8.sp,
+                    maxLines = 1,
                 )
             }
         }
@@ -616,21 +883,29 @@ private fun CompactTransportButton(
 
 @Composable
 private fun InteractiveMiniKnob(
-    label: String,
+    deck: DeckId,
+    control: MixerControl,
     value: Float,
     accent: Color,
     modifier: Modifier = Modifier,
+    height: androidx.compose.ui.unit.Dp = 48.dp,
     onValueChange: (Float) -> Unit,
     onExpand: () -> Unit,
 ) {
+    val label = control.name
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
-    val dbValue = normalizedControlToDb(value)
-    val formattedValue = if (dbValue >= 0f) "+%.1f dB".format(dbValue) else "%.1f dB".format(dbValue)
+    val formattedValue = control.formatControlValue(value)
+    // El alto del texto crece con el ajuste de fuente del sistema, así que el círculo cede espacio
+    // primero y el valor impreso desaparece antes de que la fila se desborde. TalkBack lo sigue
+    // anunciando y el editor ampliado lo muestra siempre.
+    val textLineHeight = MINI_KNOB_LABEL_DP * LocalDensity.current.fontScale
+    val indicatorSize = (height.value - textLineHeight * 2f - 2f).coerceIn(MINI_KNOB_MIN_DP, MINI_KNOB_MAX_DP).dp
+    val showValueText = height.value - textLineHeight * 2f - 2f >= MINI_KNOB_MIN_DP
 
     Box(
         modifier = modifier
-            .height(48.dp)
+            .height(height)
             .clickable(onClick = onExpand)
             .pointerInput(Unit) {
                 var dragValue = latestValue
@@ -644,7 +919,7 @@ private fun InteractiveMiniKnob(
                 )
             }
             .semantics {
-                contentDescription = "$label deck, control de prototipo"
+                contentDescription = "$label del deck ${deck.name}. Arrastrar en vertical para ajustar, tocar para ampliar"
                 stateDescription = formattedValue
                 progressBarRangeInfo = ProgressBarRangeInfo(value, 0f..1f, 23)
                 setProgress { requestedValue ->
@@ -655,15 +930,27 @@ private fun InteractiveMiniKnob(
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Text(label, color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall, fontSize = 7.sp, lineHeight = 8.sp)
+            Text(
+                label,
+                color = DjPalette.textSecondary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
             CircularProgressIndicator(
                 progress = { value },
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(indicatorSize),
                 color = accent,
                 trackColor = DjPalette.surfaceStrong,
                 strokeWidth = 2.dp,
             )
-            Text(formattedValue, color = accent, style = MaterialTheme.typography.labelSmall, fontSize = 6.sp, lineHeight = 7.sp)
+            if (showValueText) {
+                Text(
+                    formattedValue,
+                    color = accent,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -679,10 +966,9 @@ private fun ExpandedControlOverlay(
 ) {
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
-    val dbValue = normalizedControlToDb(value)
-    val formattedValue = if (dbValue >= 0f) "+%.1f dB".format(dbValue) else "%.1f dB".format(dbValue)
+    val formattedValue = control.formatControlValue(value)
 
-    Box(
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.72f))
@@ -690,10 +976,15 @@ private fun ExpandedControlOverlay(
             .semantics { contentDescription = "Cerrar control ampliado" },
         contentAlignment = Alignment.Center,
     ) {
+        // El editor se adapta a la ventana: nunca excede el área disponible ni crece sin límite.
+        val editorWidth = (maxWidth * EDITOR_WIDTH_FRACTION).coerceAtMost(EDITOR_MAX_WIDTH)
+        val editorHeight = (maxHeight * EDITOR_HEIGHT_FRACTION).coerceAtMost(EDITOR_MAX_HEIGHT)
+        val knobSize = (minOf(editorWidth, editorHeight) * EDITOR_KNOB_FRACTION)
+            .coerceIn(EDITOR_KNOB_MIN, EDITOR_KNOB_MAX)
         Surface(
             modifier = Modifier
-                .width(300.dp)
-                .height(270.dp)
+                .width(editorWidth)
+                .height(editorHeight)
                 .clickable(onClick = { }),
             color = DjPalette.surface,
             shape = RoundedCornerShape(10.dp),
@@ -715,7 +1006,7 @@ private fun ExpandedControlOverlay(
                 }
                 Box(
                     modifier = Modifier
-                        .size(132.dp)
+                        .size(knobSize)
                         .pointerInput(Unit) {
                             var dragValue = latestValue
                             detectVerticalDragGestures(
@@ -777,21 +1068,58 @@ private const val CONTROL_TAP_STEP = 1f / 24f
 private const val CONTROL_DRAG_DISTANCE = 140f
 private const val EXPANDED_CONTROL_DRAG_DISTANCE = 280f
 
+private val SECTION_SPACING = 4.dp
+private val CROSSFADER_HEIGHT = 48.dp
+private val SELECTOR_HEIGHT = 48.dp
+private val LOOP_CHIP_SIZE = 28.dp
+private val SYNC_BUTTON_MAX_HEIGHT = 24.dp
+private val TRACK_STATUS_LINE_MIN_HEIGHT = 38.dp
+private const val COVER_ICON_RATIO = 0.55f
+private const val EQUALIZER_WEIGHT = 0.9f
+private const val MINI_KNOB_LABEL_DP = 12f
+private const val MINI_KNOB_MIN_DP = 14f
+private const val MINI_KNOB_MAX_DP = 24f
+private const val EDITOR_WIDTH_FRACTION = 0.92f
+private const val EDITOR_HEIGHT_FRACTION = 0.94f
+private val EDITOR_MAX_WIDTH = 340.dp
+private val EDITOR_MAX_HEIGHT = 300.dp
+private const val EDITOR_KNOB_FRACTION = 0.46f
+private val TRACK_MENU_ICON_SIZE = 18.dp
+private val TRACK_MENU_MAX_WIDTH = 260.dp
+private val EDITOR_KNOB_MIN = 64.dp
+private val EDITOR_KNOB_MAX = 140.dp
+
 @Composable
-private fun CompactStemButton(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: Boolean, accent: Color, onClick: () -> Unit) {
+private fun CompactStemButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     Box(
-        modifier = Modifier.size(48.dp).clickable(onClick = onClick).semantics { contentDescription = "$label, ${if (selected) "seleccionado" else "disponible"}" },
+        modifier = modifier
+            .height(48.dp)
+            .widthIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = "$label, ${if (selected) "seleccionado" else "disponible"}" },
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.height(30.dp).width(38.dp),
+            modifier = Modifier.fillMaxWidth().height(34.dp),
             color = if (selected) accent.copy(alpha = 0.2f) else DjPalette.surfaceStrong,
             shape = RoundedCornerShape(5.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) accent else DjPalette.divider),
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 Icon(icon, contentDescription = null, tint = if (selected) accent else DjPalette.textSecondary, modifier = Modifier.size(11.dp))
-                Text(label, color = if (selected) accent else DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall, fontSize = 7.sp)
+                Text(
+                    label,
+                    color = if (selected) accent else DjPalette.textSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -840,35 +1168,16 @@ private fun RowScope.StemButton(
     )
 }
 
-@Composable
-private fun Knob(label: String, progress: Float, accent: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(48.dp)) {
-            CircularProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxSize(),
-                color = accent,
-                trackColor = DjPalette.surfaceStrong,
-                strokeWidth = 3.dp,
-            )
-            Surface(
-                modifier = Modifier.size(37.dp),
-                shape = CircleShape,
-                color = DjPalette.background,
-                border = androidx.compose.foundation.BorderStroke(1.dp, DjPalette.divider),
-            ) { Box(Modifier.fillMaxSize()) }
-        }
-        Text(label, color = DjPalette.textSecondary, style = MaterialTheme.typography.labelSmall)
-    }
-}
+private class PendingSeek(val frame: Long, val atNanos: Long)
 
 @Composable
 private fun Waveform(
     modifier: Modifier,
     accent: Color,
     phase: Int,
+    deck: DeckId,
+    positions: StateFlow<EngineSnapshot>,
     isPlaying: Boolean,
-    sourceFrame: SourceFrame,
     sourceFrameCount: Long,
     waveform: WaveformData?,
     onSeek: (SourceFrame) -> Unit,
@@ -898,48 +1207,112 @@ private fun Waveform(
         }
     }
 
-    val positionFraction = if (hasCanonicalPosition) {
-        (sourceFrame.value.toDouble() / sourceFrameCount.toDouble()).toFloat().coerceIn(0f, 1f)
-    } else {
-        scrollFraction.value / WAVEFORM_SCROLL_BARS * bars.size
+    // Posición mostrada. Se escribe por frame de pantalla leyendo el StateFlow directamente
+    // (sin collect), y el Canvas la lee solo en fase de draw: cada tick invalida el dibujo,
+    // nunca la composición. Entre snapshots (~30 Hz) se extrapola con el reloj de frames para
+    // que el cursor avance a la cadencia del display.
+    val displayedFraction = remember { mutableFloatStateOf(0f) }
+    // Fracción bajo el dedo mientras se arrastra (preview del scrubbing).
+    val dragFraction = remember { mutableStateOf<Float?>(null) }
+    // Tras soltar, mantiene la posición pedida hasta que el engine converge, evitando que la
+    // barra salte hacia atrás mientras el seek viaja por el decodificador y la latencia BT.
+    val pendingSeek = remember { mutableStateOf<PendingSeek?>(null) }
+    // Copia gruesa (0..100) para accesibilidad: recompone como mucho una vez por 1 % de pista.
+    val coarsePercent = remember { mutableIntStateOf(0) }
+
+    if (hasCanonicalPosition) {
+        LaunchedEffect(deck, sourceFrameCount) {
+            var lastFrame = -1L
+            var lastChangeNanos = 0L
+            while (true) {
+                withFrameNanos { now ->
+                    val snapshot = positions.value.deck(deck)
+                    val count = snapshot.sourceFrameCount
+                    if (count <= 0L) return@withFrameNanos
+                    val rate = snapshot.sourceSampleRate
+                    var frame = snapshot.sourceFrame.value
+                    if (frame != lastFrame) {
+                        lastFrame = frame
+                        lastChangeNanos = now
+                    } else if (snapshot.isPlaying && rate > 0) {
+                        val extrapolated = ((now - lastChangeNanos) / 1_000_000_000.0 * rate).toLong()
+                        frame += extrapolated.coerceAtMost(rate / 5L)
+                    }
+                    val pending = pendingSeek.value
+                    if (pending != null) {
+                        val caughtUp = frame >= pending.frame && frame <= pending.frame + rate
+                        if (caughtUp || now - pending.atNanos > SEEK_HOLD_TIMEOUT_NANOS) {
+                            pendingSeek.value = null
+                        } else {
+                            frame = pending.frame
+                        }
+                    }
+                    val fraction = (frame.toDouble() / count.toDouble()).toFloat().coerceIn(0f, 1f)
+                    displayedFraction.floatValue = fraction
+                    coarsePercent.intValue = (fraction * 100f).toInt()
+                }
+            }
+        }
     }
+
+    val a11yFraction = coarsePercent.intValue / 100f
     val waveformModifier = modifier
-        .pointerInput(sourceFrameCount, actualLevels) {
+        .pointerInput(sourceFrameCount) {
             awaitPointerEventScope {
                 while (true) {
                     val down = awaitPointerEvent().changes.firstOrNull { it.pressed && !it.previousPressed }
                         ?: continue
                     down.consume()
-                    var lastPosition = down.position
+                    if (sourceFrameCount <= 0L) continue
+                    // Arrastre relativo e invertido: se mueve la waveform bajo el cursor, no el
+                    // cursor. Dedo a la derecha = rebobinar; el ancho completo equivale a la
+                    // pista entera.
+                    val startX = down.position.x
+                    val startFraction = dragFraction.value ?: displayedFraction.floatValue
+                    var lastFraction = startFraction
+                    dragFraction.value = lastFraction
                     while (true) {
                         val change = awaitPointerEvent().changes.firstOrNull() ?: break
-                        lastPosition = change.position
+                        val delta = (change.position.x - startX) / size.width
+                        lastFraction = (startFraction - delta).coerceIn(0f, 1f)
                         if (change.pressed) {
                             change.consume()
+                            dragFraction.value = lastFraction
                         } else {
-                            if (sourceFrameCount > 0L) {
-                                val fraction = (lastPosition.x / size.width).coerceIn(0f, 1f)
-                                onSeek(SourceFrame((fraction * sourceFrameCount).toLong()))
-                            }
+                            val frame = (lastFraction * sourceFrameCount).toLong()
+                            pendingSeek.value = PendingSeek(frame, System.nanoTime())
+                            displayedFraction.floatValue = lastFraction
+                            onSeek(SourceFrame(frame))
                             break
                         }
                     }
+                    dragFraction.value = null
                 }
             }
         }
         .semantics {
-            val progress = if (sourceFrameCount > 0L) positionFraction else 0f
             contentDescription = "Waveform, arrastra para buscar"
-            stateDescription = "${formatTime(sourceFrame.value, sourceFrameCount, waveform?.sampleRate ?: 0)}"
-            progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f, 100)
+            stateDescription = formatTime(
+                (a11yFraction * sourceFrameCount).toLong(),
+                sourceFrameCount,
+                waveform?.sampleRate ?: 0,
+            )
+            progressBarRangeInfo = ProgressBarRangeInfo(a11yFraction, 0f..1f, 100)
             setProgress { requestedValue ->
                 if (sourceFrameCount <= 0L) return@setProgress false
-                onSeek(SourceFrame((requestedValue.coerceIn(0f, 1f) * sourceFrameCount).toLong()))
+                val frame = (requestedValue.coerceIn(0f, 1f) * sourceFrameCount).toLong()
+                pendingSeek.value = PendingSeek(frame, System.nanoTime())
+                onSeek(SourceFrame(frame))
                 true
             }
         }
 
     Canvas(modifier = waveformModifier) {
+        val positionFraction = dragFraction.value ?: if (hasCanonicalPosition) {
+            displayedFraction.floatValue
+        } else {
+            scrollFraction.value / WAVEFORM_SCROLL_BARS * bars.size
+        }
         val center = size.height / 2f
         val step = size.width / bars.size
         val cursorX = size.width * WAVEFORM_CURSOR_FRACTION
@@ -990,9 +1363,44 @@ private fun formatTime(frame: Long, frameCount: Long, sampleRate: Int): String {
 private const val WAVEFORM_SCROLL_DURATION_MS = 1_800
 private const val WAVEFORM_SCROLL_BARS = 24f
 private const val WAVEFORM_CURSOR_FRACTION = 0.5f
+private const val SEEK_HOLD_TIMEOUT_NANOS = 1_500_000_000L
+private const val POSITION_TEXT_PERIOD_MS = 250L
+private val DECK_PANEL_KNOB_HEIGHT = 64.dp
+
+/**
+ * Texto de tiempo transcurrido/restante de un deck. Lee la posición fuera del uiState y se
+ * refresca por sondeo ligero, de modo que solo recompone este Text (como mucho una vez por
+ * segundo, cuando cambia el texto) y no el panel completo.
+ */
+@Composable
+private fun DeckPositionText(
+    positions: StateFlow<EngineSnapshot>,
+    deck: DeckId,
+    fallback: String,
+    remaining: Boolean,
+    modifier: Modifier = Modifier,
+    prefix: String = "",
+) {
+    val text by produceState(initialValue = prefix + fallback, positions, deck, remaining, fallback, prefix) {
+        while (true) {
+            val snapshot = positions.value.deck(deck)
+            val formatted = if (remaining) formatRemaining(snapshot, fallback) else formatElapsed(snapshot, fallback)
+            val next = prefix + formatted
+            if (value != next) value = next
+            delay(POSITION_TEXT_PERIOD_MS)
+        }
+    }
+    Text(
+        text,
+        color = DjPalette.textSecondary,
+        style = MaterialTheme.typography.labelSmall,
+        maxLines = 1,
+        modifier = modifier,
+    )
+}
 
 @Composable
-private fun EqualizerPreview(modifier: Modifier) {
+private fun EqualizerPreview(modifier: Modifier, onResetDecks: () -> Unit = {}) {
     val bands = listOf("SUB", "BASS", "LOW\nMID", "MID", "HIGH\nMID", "TREBLE")
     val values = listOf(0.78f, 0.36f, 0.42f, 0.62f, 0.4f, 0.65f)
     DjPanel(modifier = modifier, color = DjPalette.surface, borderColor = DjPalette.deckA.copy(alpha = 0.25f)) {
@@ -1019,10 +1427,13 @@ private fun EqualizerPreview(modifier: Modifier) {
         }
         Spacer(Modifier.height(9.dp))
         OutlinedButton(
-            onClick = { },
-            modifier = Modifier.fillMaxWidth().height(38.dp),
+            onClick = onResetDecks,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .semantics { contentDescription = "Reiniciar EQ y ganancia de ambos decks a neutro" },
             colors = ButtonDefaults.outlinedButtonColors(contentColor = DjPalette.deckA),
-        ) { Text("ON", style = MaterialTheme.typography.labelSmall) }
+        ) { Text("RESET EQ DECKS", style = MaterialTheme.typography.labelSmall) }
     }
 }
 

@@ -97,6 +97,20 @@ enum class StemPreset(val gains: Map<Stem, Float>) {
     DRUMS(mapOf(Stem.VOCALS to 0f, Stem.DRUMS to 1f, Stem.BASS to 0f, Stem.OTHER to 0f)),
 }
 
+/**
+ * Set de stems importado desde fuera del dispositivo y validado en almacenamiento privado.
+ * La resolución a ficheros concretos es propiedad de la capa de plataforma; features solo
+ * necesitan identidad y nombre.
+ */
+data class ImportedStemSet(
+    val trackId: TrackId,
+    val name: String,
+) {
+    init {
+        require(name.isNotBlank()) { "Stem set name must not be blank" }
+    }
+}
+
 data class TrackSummary(
     val id: TrackId,
     val title: String,

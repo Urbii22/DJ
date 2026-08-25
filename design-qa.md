@@ -65,4 +65,56 @@
 - The fresh capture was repeated on the unlocked Samsung device. The phone viewport resolves to `COMPACT_DUAL`; the hierarchy dump reports no scrollable nodes in the mixer and exposes the expanded LOW control as a seekable accessibility node.
 - Waveform motion is currently a UI preview driven by the confirmed `isPlaying` snapshot. Source-frame position and real seek-linked waveform progression remain part of the transport/waveform work in M03/M07.
 
+## Pase de adaptabilidad universal — 2026-08-25
+
+### Alcance
+
+La interfaz deja de depender de un viewport de referencia. El shell mide la ventana realmente
+utilizable y todas las medidas densas se derivan de ella y del `fontScale` del sistema.
+
+- `core/designsystem/src/main/kotlin/com/diego/dj/designsystem/DjAdaptive.kt`: mide la ventana ya
+  descontados notch, barra de gestos y multi-window, y publica `LocalDjLayout` (escala continua,
+  alto de barra superior, ancho y alto de item del rail, padding de página).
+- `feature/mixer/.../MixerWindowSpec.kt`: `resolveMixerDeckMetrics` sustituye el escalón booleano
+  `ultraCompact` por una interpolación continua. Orden de cesión: espaciado → portada y forma de
+  onda → fila de tiempos. Los tres objetivos táctiles (transporte, knobs, stems) se mantienen en
+  48 dp siempre; por debajo del mínimo accesible el panel se desplaza en vez de recortar.
+- `feature/library/.../LibraryLayoutSpec.kt`: el carril de playlists y las columnas BPM/KEY/TIME/
+  STATE se retiran por ancho; la lista pasa a `LazyColumn` (antes se recortaba a cinco filas fijas).
+- `MainActivity`: edge-to-edge real (`setDecorFitsSystemWindows(false)` + recorte de pantalla
+  `ALWAYS`) con la UI separada por `WindowInsets.safeDrawing`; rail propio con scroll, etiquetas que
+  desaparecen cuando no caben y ancho adaptativo.
+
+### Evidencia en dispositivo
+
+Capturas en `build/ui-adaptive-pass-2026-08-25/` sobre dispositivo físico Z2469N (720×1600, 320 dpi),
+usando overrides reversibles de `wm size` / `wm density` / `font_scale`:
+
+| Caso | Ventana útil | Resultado |
+| --- | --- | --- |
+| `01`, `09` | 800×360 dp | Dos decks completos, sin recorte, rail con las seis rutas |
+| `02` | 640×320 dp | Dos decks, forma de onda reducida, fila de tiempos retirada |
+| `03`, `06` | 533×240 dp | Cae a un deck; el panel se desplaza y knobs/stems siguen alcanzables |
+| `04` | 1280×576 dp | Composición EXPANDED con ecualizador, sin desbordes |
+| `08` | 800×360 dp, `fontScale` 1.5 | Sin solapes; el rail pasa a solo iconos y el valor en dB del knob se retira |
+| `10`, `11` | 800×360 dp | Selector de pista desde el mixer y carga real en Deck A |
+
+### Cobertura automática
+
+- `core/designsystem/src/test/.../DjAdaptiveTest.kt`
+- `feature/mixer/src/test/.../MixerWindowSpecTest.kt` (matriz alto × `fontScale`, invariante de que
+  el panel nunca pide más alto del disponible salvo en modo scroll)
+- `feature/library/src/test/.../LibraryLayoutSpecTest.kt`
+- `feature/mixer/src/test/.../MixerTrackPickerTest.kt`
+
+### Hallazgos corregidos durante el pase
+
+- El rail se cortaba 1 dp por el divisor de la barra superior: ahora se reserva en el cálculo.
+- A `fontScale` 1.5 la tercera línea del track se recortaba: el umbral escala con la fuente.
+
+### Límite conocido
+
+Por debajo de ~216 dp de alto útil de panel (ventanas partidas extremas) el deck se desplaza. Es
+deliberado: la alternativa sería bajar de 48 dp los objetivos táctiles esenciales.
+
 ## Current result: passed

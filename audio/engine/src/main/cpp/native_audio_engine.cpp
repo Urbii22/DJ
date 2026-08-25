@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr uint32_t kAbiVersion = 1;
+constexpr uint32_t kAbiVersion = 2;
 constexpr uint32_t kWaveformLevels = 1024;
 constexpr uint32_t kRingFrames = 32768;
 constexpr uint32_t kSourceQueueFrames = 8192;
@@ -34,6 +34,34 @@ constexpr uint32_t kStateLoading = 1;
 constexpr uint32_t kStateReady = 2;
 constexpr uint32_t kStateError = 3;
 constexpr double kQ32 = 4294967296.0;
+
+// DJ EQ: cruce LOW/MID en 250 Hz y MID/HIGH en 2.5 kHz con splits complementarios de primer
+// orden (low + mid + high == input exacto con ganancias unitarias). Ganancia 0 == kill real.
+constexpr float kEqLowCrossoverHz = 250.0f;
+constexpr float kEqHighCrossoverHz = 2500.0f;
+constexpr float kMaxDeckGain = 4.0f;
+constexpr float kGainSmoothingSeconds = 0.005f;
+constexpr uint32_t kDeckGainSlots = 4;  // trim, low, mid, high
+constexpr uint32_t kDeckGainCount = 2 * kDeckGainSlots;
+constexpr uint32_t kMaxStems = 4;  // vocals, drums, bass, other (orden del enum Kotlin `Stem`)
+constexpr uint32_t kStemGainCount = 2 * kMaxStems;
+constexpr int32_t kStemPresetCount = 5;
+
+// Ganancias por preset en orden VOCALS, DRUMS, BASS, OTHER; los ordinales replican el enum
+// Kotlin `StemPreset` (ALL, INSTRUMENTAL, ACAPELLA, RHYTHM, DRUMS).
+constexpr float kStemPresetGains[kStemPresetCount][kMaxStems] = {
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 1.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f},
+};
+
+enum ParameterId : jint {
+    kParamCrossfader = 1,
+    kParamDeckGainBase = 2,   // 2..9 = deck * 4 + {trim, low, mid, high}
+    kParamStemGainBase = 10,  // 10..17 = deck * 4 + {vocals, drums, bass, other}
+};
 
 enum Status : jint {
     kOk = 0,
@@ -87,6 +115,9 @@ struct DeckSnapshotWire {
     int32_t sourceSampleRate;
     uint32_t state;
     uint32_t isPlaying;
+    uint32_t hasStems;
+    int32_t presetOrdinal;
+    float stemGains[kMaxStems];
     uint32_t reserved;
 };
 
@@ -101,7 +132,7 @@ struct WaveformHeaderWire {
 static_assert(sizeof(CommandWire) == 40, "CommandWire ABI changed");
 static_assert(sizeof(SourceWire) == 24, "SourceWire ABI changed");
 static_assert(sizeof(SnapshotHeaderWire) == 16, "SnapshotHeaderWire ABI changed");
-static_assert(sizeof(DeckSnapshotWire) == 40, "DeckSnapshotWire ABI changed");
+static_assert(sizeof(DeckSnapshotWire) == 64, "DeckSnapshotWire ABI changed");
 static_assert(sizeof(WaveformHeaderWire) == 24, "WaveformHeaderWire ABI changed");
 
 class UniqueFd final {
@@ -180,6 +211,23 @@ private:
     alignas(64) std::atomic<uint32_t> readIndex_{0};
     alignas(64) std::atomic<uint32_t> writeIndex_{0};
 };
+
+class OnePoleLowPass final {
+public:
+    void setCoefficient(float coefficient) noexcept { coefficient_ = coefficient; }
+    float process(float sample) noexcept {
+        state_ += coefficient_ * (sample - state_);
+        return state_;
+    }
+
+private:
+    float coefficient_ = 1.0f;
+    float state_ = 0.0f;
+};
+
+float onePoleCoefficient(float cutoffHz, float sampleRate) noexcept {
+    return 1.0f - std::exp(-6.28318530718f * cutoffHz / sampleRate);
+}
 
 struct StereoFrame final {
     float left = 0.0f;
@@ -274,7 +322,7 @@ bool inspectSource(int fd, int64_t offset, int64_t length, SourceInfo& result) n
 
 class DeckDecoder final {
 public:
-    explicit DeckDecoder(int32_t outputSampleRate) noexcept : outputSampleRate_(outputSampleRate) {
+    explicit DeckDecoder(int32_t outputSampleRate = 48000) noexcept : outputSampleRate_(outputSampleRate) {
         for (float& level : waveform_) level = 0.0f;
     }
 
@@ -306,6 +354,7 @@ public:
         sourceChannels_ = std::min(sourceInfo.channels, static_cast<int32_t>(kMaxChannels));
         mime_ = sourceInfo.mime;
         positionQ32_.store(0, std::memory_order_release);
+        flushPending_.store(false, std::memory_order_release);
         state_.store(kStateLoading, std::memory_order_release);
         error_.store(kOk, std::memory_order_release);
         ring_.clear();
@@ -335,23 +384,47 @@ public:
         flushing_.store(false, std::memory_order_release);
     }
 
+    bool hasCommandCapacity() noexcept {
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        return commandCount_ < kCommandCapacity;
+    }
+
     bool enqueue(const CommandWire& command) noexcept {
         std::lock_guard<std::mutex> lock(commandMutex_);
         if (commandCount_ >= kCommandCapacity) return false;
         commands_[(commandRead_ + commandCount_) % kCommandCapacity] = command;
         ++commandCount_;
+        if (command.type == kSeek || command.type == kCue) {
+            flushPending_.store(true, std::memory_order_release);
+        }
         wake_.notify_one();
         return true;
     }
 
-    bool read(float& left, float& right) noexcept {
-        if (!playing_.load(std::memory_order_acquire) || flushing_.load(std::memory_order_acquire)) {
-            return false;
-        }
+    // El gating de reproducción vive en el deck (unidad de 1 o 4 decoders): así los cuatro
+    // stems consumen frame a frame en lockstep o no consume ninguno, y no pueden derivar.
+    bool readable() const noexcept {
+        return !flushing_.load(std::memory_order_acquire) && ring_.availableToRead() > 0U;
+    }
+
+    bool readFrame(float& left, float& right) noexcept {
+        if (flushing_.load(std::memory_order_acquire)) return false;
         if (!ring_.read(left, right)) return false;
         const uint64_t step = sourceStepQ32_.load(std::memory_order_relaxed);
         positionQ32_.fetch_add(static_cast<int64_t>(step), std::memory_order_relaxed);
         return true;
+    }
+
+    /** Deja el slot vacío y sin worker; usado al cambiar de stems a original o al recargar. */
+    void unload() noexcept {
+        stop();
+        ring_.clear();
+        trackId_.store(0, std::memory_order_release);
+        sourceFrameCount_.store(0, std::memory_order_release);
+        sourceRate_.store(0, std::memory_order_release);
+        positionQ32_.store(0, std::memory_order_release);
+        state_.store(kStateEmpty, std::memory_order_release);
+        error_.store(kOk, std::memory_order_release);
     }
 
     void setPlaying(bool playing) noexcept { playing_.store(playing, std::memory_order_release); }
@@ -401,6 +474,7 @@ private:
         }
         if (command.type != kSeek && command.type != kCue) return;
 
+        flushPending_.store(false, std::memory_order_release);
         const int64_t boundedFrame = std::max<int64_t>(
                 0, std::min(command.sourceFrame, sourceFrameCount()));
         resetPlayback(extractor, codec, boundedFrame);
@@ -523,12 +597,16 @@ private:
                 emitResampled();
                 queued = sourceQueue_.push(frame);
             }
+            // Un seek/cue pendiente va a descartar todo lo encolado: salir de la espera de
+            // hueco en el ring para atender el comando en cuanto antes.
             while (!queued && playing_.load(std::memory_order_acquire) &&
-                    !stopRequested_.load(std::memory_order_acquire)) {
+                    !stopRequested_.load(std::memory_order_acquire) &&
+                    !flushPending_.load(std::memory_order_acquire)) {
                 emitResampled();
                 queued = sourceQueue_.push(frame);
                 if (!queued) std::this_thread::yield();
             }
+            if (flushPending_.load(std::memory_order_acquire)) return;
             if (!queued) continue;
             emitResampled();
         }
@@ -700,6 +778,7 @@ private:
     std::atomic<uint64_t> sourceStepQ32_{0};
     std::atomic<bool> playing_{false};
     std::atomic<bool> flushing_{false};
+    std::atomic<bool> flushPending_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<uint32_t> state_{kStateEmpty};
     std::atomic<jint> error_{kOk};
@@ -726,10 +805,35 @@ private:
     int32_t outputIndex_ = -1;
 };
 
+/**
+ * Un deck es una unidad de 1 decoder (original) o kMaxStems decoders sample-locked (stems).
+ * El flag de reproducción vive aquí: el callback consume de todos los slots o de ninguno.
+ */
+struct DeckUnit final {
+    std::array<DeckDecoder, kMaxStems> slots;
+    std::atomic<uint32_t> stemCount{0};  // 0 = vacío, 1 = original, kMaxStems = stems
+    std::atomic<bool> playing{false};
+    std::atomic<int32_t> presetOrdinal{0};
+
+    DeckDecoder& primary() noexcept { return slots[0]; }
+    const DeckDecoder& primary() const noexcept { return slots[0]; }
+
+    void stopAll() noexcept {
+        playing.store(false, std::memory_order_release);
+        for (auto& slot : slots) slot.stop();
+    }
+
+    void unloadAll() noexcept {
+        playing.store(false, std::memory_order_release);
+        stemCount.store(0, std::memory_order_release);
+        for (auto& slot : slots) slot.unload();
+    }
+};
+
 class NativeAudioEngine final : public oboe::AudioStreamDataCallback {
 public:
-    NativeAudioEngine() noexcept
-            : deckA_(48000), deckB_(48000) {
+    NativeAudioEngine() noexcept {
+        configureDsp();
         std::shared_ptr<oboe::AudioStream> stream;
         oboe::AudioStreamBuilder builder;
         builder.setDirection(oboe::Direction::Output)
@@ -749,16 +853,17 @@ public:
             stream_.reset();
             return;
         }
-        deckA_.setOutputSampleRate(outputSampleRate_);
-        deckB_.setOutputSampleRate(outputSampleRate_);
+        for (auto& slot : deckA_.slots) slot.setOutputSampleRate(outputSampleRate_);
+        for (auto& slot : deckB_.slots) slot.setOutputSampleRate(outputSampleRate_);
+        configureDsp();
         crossfader_.store(0.5f, std::memory_order_release);
         crossfadeGainA_.store(0.70710677f, std::memory_order_release);
         crossfadeGainB_.store(0.70710677f, std::memory_order_release);
     }
 
     ~NativeAudioEngine() override {
-        deckA_.stop();
-        deckB_.stop();
+        deckA_.stopAll();
+        deckB_.stopAll();
         if (stream_) {
             stream_->requestStop();
             stream_->close();
@@ -780,47 +885,151 @@ public:
         if (!valid() || fd < 0 || length <= 0) return kInvalidArgument;
         SourceInfo info{};
         if (!inspectSource(fd, offset, length, info)) return kUnsupportedFormat;
-        DeckDecoder& target = deck == 0U ? deckA_ : deckB_;
+        DeckUnit& unit = deck == 0U ? deckA_ : deckB_;
+        // Detener consumo y limpiar slots de un set de stems anterior antes de tocar el slot 0.
+        unit.playing.store(false, std::memory_order_release);
+        unit.stemCount.store(0, std::memory_order_release);
+        for (uint32_t slot = 1; slot < kMaxStems; ++slot) unit.slots[slot].unload();
+        DeckDecoder& target = unit.primary();
         target.setOutputSampleRate(outputSampleRate_);
         if (!target.prepare(fd, offset, length, trackId, info)) return kNonSeekableSource;
-        const uint64_t step = static_cast<uint64_t>(
-                std::max(1.0, (static_cast<double>(info.sampleRate) / outputSampleRate_) * kQ32));
-        target.setSourceStep(step);
+        target.setSourceStep(sourceStepFor(info.sampleRate));
+        unit.presetOrdinal.store(0, std::memory_order_release);
+        unit.stemCount.store(1U, std::memory_order_release);
+        return kOk;
+    }
+
+    jint prepareStems(
+            uint32_t deck,
+            const int32_t* fds,
+            const int64_t* offsets,
+            const int64_t* lengths,
+            int64_t trackId) noexcept {
+        if (!valid() || fds == nullptr || offsets == nullptr || lengths == nullptr) {
+            return kInvalidArgument;
+        }
+        std::array<SourceInfo, kMaxStems> infos{};
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            if (fds[stem] < 0 || lengths[stem] <= 0) return kInvalidArgument;
+            if (!inspectSource(fds[stem], offsets[stem], lengths[stem], infos[stem])) {
+                return kUnsupportedFormat;
+            }
+        }
+        const int32_t rate = infos[0].sampleRate;
+        if (rate <= 0) return kUnsupportedFormat;
+        int64_t minFrames = infos[0].frameCount;
+        int64_t maxFrames = infos[0].frameCount;
+        for (const SourceInfo& info : infos) {
+            if (info.sampleRate != rate) return kUnsupportedFormat;
+            minFrames = std::min(minFrames, info.frameCount);
+            maxFrames = std::max(maxFrames, info.frameCount);
+        }
+        // Los cuatro stems deben ser el mismo material: se tolera solo el redondeo de duración
+        // del contenedor (100 ms). El frame count canónico del set es el mínimo.
+        if (minFrames <= 0 || maxFrames - minFrames > rate / 10) return kUnsupportedFormat;
+
+        DeckUnit& unit = deck == 0U ? deckA_ : deckB_;
+        unit.playing.store(false, std::memory_order_release);
+        unit.stemCount.store(0, std::memory_order_release);
+        const uint64_t step = sourceStepFor(rate);
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            SourceInfo info = infos[stem];
+            info.frameCount = minFrames;
+            DeckDecoder& slot = unit.slots[stem];
+            slot.setOutputSampleRate(outputSampleRate_);
+            if (!slot.prepare(fds[stem], offsets[stem], lengths[stem], trackId, info)) {
+                unit.unloadAll();
+                return kNonSeekableSource;
+            }
+            slot.setSourceStep(step);
+        }
+        // Un set recién cargado arranca audible: preset ALL y ganancias unitarias confirmadas.
+        const uint32_t gainBase = deck * kMaxStems;
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            stemGainTargets_[gainBase + stem].store(1.0f, std::memory_order_release);
+        }
+        unit.presetOrdinal.store(0, std::memory_order_release);
+        unit.stemCount.store(kMaxStems, std::memory_order_release);
         return kOk;
     }
 
     jint commit(uint32_t deck) noexcept {
         if (!valid()) return kInvalidHandle;
-        return (deck == 0U ? deckA_ : deckB_).commit() ? kOk : kDecoderFailure;
+        DeckUnit& unit = deck == 0U ? deckA_ : deckB_;
+        const uint32_t count = unit.stemCount.load(std::memory_order_acquire);
+        if (count == 0U) return kInvalidArgument;
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            if (!unit.slots[slot].commit()) {
+                unit.unloadAll();
+                return kDecoderFailure;
+            }
+        }
+        return kOk;
     }
 
     jint enqueue(const CommandWire& command) noexcept {
         if (!valid() || command.deck > 1U || command.sourceFrame < 0) return kInvalidArgument;
-        DeckDecoder& deck = command.deck == 0U ? deckA_ : deckB_;
-        if (!deck.enqueue(command)) return kQueueFull;
+        DeckUnit& unit = command.deck == 0U ? deckA_ : deckB_;
+        if (command.type == kPreset) {
+            if (command.preset < 0 || command.preset >= kStemPresetCount) return kInvalidArgument;
+            const uint32_t gainBase = command.deck * kMaxStems;
+            for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+                stemGainTargets_[gainBase + stem].store(
+                        kStemPresetGains[command.preset][stem], std::memory_order_release);
+            }
+            unit.presetOrdinal.store(command.preset, std::memory_order_release);
+            return kOk;
+        }
+        const uint32_t count = unit.stemCount.load(std::memory_order_acquire);
+        if (count == 0U) return kInvalidArgument;
+        // Entrega todo-o-nada: un seek aplicado a tres de cuatro stems los desalinearía.
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            if (!unit.slots[slot].hasCommandCapacity()) return kQueueFull;
+        }
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            if (!unit.slots[slot].enqueue(command)) return kQueueFull;
+        }
         if (command.type == kPlay) {
-            deck.setPlaying(true);
+            unit.playing.store(true, std::memory_order_release);
             startOutput();
         } else if (command.type == kPause || command.type == kCue) {
-            deck.setPlaying(false);
+            unit.playing.store(false, std::memory_order_release);
         }
         return kOk;
     }
 
     jint setParameter(jint parameterId, float value) noexcept {
-        if (!valid() || parameterId != 1) return kInvalidArgument;
-        const float bounded = std::max(0.0f, std::min(1.0f, value));
-        const float angle = bounded * 1.57079632679f;
-        crossfader_.store(bounded, std::memory_order_release);
-        crossfadeGainA_.store(std::cos(angle), std::memory_order_release);
-        crossfadeGainB_.store(std::sin(angle), std::memory_order_release);
-        return kOk;
+        if (!valid() || std::isnan(value)) return kInvalidArgument;
+        if (parameterId == kParamCrossfader) {
+            const float bounded = std::max(0.0f, std::min(1.0f, value));
+            const float angle = bounded * 1.57079632679f;
+            crossfader_.store(bounded, std::memory_order_release);
+            crossfadeGainA_.store(std::cos(angle), std::memory_order_release);
+            crossfadeGainB_.store(std::sin(angle), std::memory_order_release);
+            return kOk;
+        }
+        if (parameterId >= kParamDeckGainBase &&
+                parameterId < kParamDeckGainBase + static_cast<jint>(kDeckGainCount)) {
+            const float bounded = std::max(0.0f, std::min(kMaxDeckGain, value));
+            deckGainTargets_[static_cast<uint32_t>(parameterId - kParamDeckGainBase)]
+                    .store(bounded, std::memory_order_release);
+            return kOk;
+        }
+        if (parameterId >= kParamStemGainBase &&
+                parameterId < kParamStemGainBase + static_cast<jint>(kStemGainCount)) {
+            const float bounded = std::max(0.0f, std::min(1.0f, value));
+            stemGainTargets_[static_cast<uint32_t>(parameterId - kParamStemGainBase)]
+                    .store(bounded, std::memory_order_release);
+            return kOk;
+        }
+        return kInvalidArgument;
     }
 
     jint readSnapshot(void* destination, size_t capacity) const noexcept {
         if (!valid() || destination == nullptr || capacity < sizeof(SnapshotHeaderWire) + (2U * sizeof(DeckSnapshotWire))) {
             return kInvalidArgument;
         }
+        refreshOutputLatency();
         auto* output = static_cast<uint8_t*>(destination);
         SnapshotHeaderWire header{
                 kAbiVersion,
@@ -828,29 +1037,45 @@ public:
                 outputSampleRate_,
                 crossfader_.load(std::memory_order_acquire),
         };
+        const float latencyMs = outputLatencyMs_.load(std::memory_order_acquire);
         std::memcpy(output, &header, sizeof(header));
-        writeDeck(output + sizeof(header), deckA_);
-        writeDeck(output + sizeof(header) + sizeof(DeckSnapshotWire), deckB_);
+        writeDeck(output + sizeof(header), deckA_, 0U, latencyMs);
+        writeDeck(output + sizeof(header) + sizeof(DeckSnapshotWire), deckB_, 1U, latencyMs);
         return kOk;
     }
 
     jint readWaveform(uint32_t deckIndex, void* destination, size_t capacity) const noexcept {
         if (!valid() || destination == nullptr || capacity < sizeof(WaveformHeaderWire)) return kInvalidArgument;
-        const DeckDecoder& deck = deckIndex == 0U ? deckA_ : deckB_;
+        const DeckUnit& unit = deckIndex == 0U ? deckA_ : deckB_;
+        const DeckDecoder& primary = unit.primary();
         const size_t required = sizeof(WaveformHeaderWire) + (kWaveformLevels * sizeof(float));
         if (capacity < required) return kInvalidArgument;
         auto* output = static_cast<uint8_t*>(destination);
         const WaveformHeaderWire header{
                 kAbiVersion,
                 static_cast<uint32_t>(required),
-                deck.sourceSampleRate(),
+                primary.sourceSampleRate(),
                 static_cast<int32_t>(kWaveformLevels),
-                deck.sourceFrameCount(),
+                primary.sourceFrameCount(),
         };
         std::memcpy(output, &header, sizeof(header));
-        const uint32_t copied = deck.copyWaveform(
-                reinterpret_cast<float*>(output + sizeof(header)), kWaveformLevels);
+        auto* levels = reinterpret_cast<float*>(output + sizeof(header));
+        const uint32_t copied = primary.copyWaveform(levels, kWaveformLevels);
         if (copied < kWaveformLevels) return kDecoderFailure;
+        // Con stems la forma de onda visible es el pico por bucket de las cuatro capas: representa
+        // la suma audible mejor que cualquier stem individual. Se ejecuta en el hilo de polling.
+        const uint32_t count = unit.stemCount.load(std::memory_order_acquire);
+        if (count > 1U) {
+            std::array<float, kWaveformLevels> layer{};
+            for (uint32_t slot = 1; slot < count; ++slot) {
+                if (unit.slots[slot].copyWaveform(layer.data(), kWaveformLevels) < kWaveformLevels) {
+                    continue;
+                }
+                for (uint32_t level = 0; level < kWaveformLevels; ++level) {
+                    levels[level] = std::max(levels[level], layer[level]);
+                }
+            }
+        }
         return kOk;
     }
 
@@ -864,14 +1089,24 @@ public:
         const float gainA = crossfadeGainA_.load(std::memory_order_relaxed);
         const float gainB = crossfadeGainB_.load(std::memory_order_relaxed);
         for (int32_t frame = 0; frame < numFrames; ++frame) {
+            for (uint32_t slot = 0; slot < kDeckGainCount; ++slot) {
+                const float target = deckGainTargets_[slot].load(std::memory_order_relaxed);
+                deckGainsSmoothed_[slot] += (target - deckGainsSmoothed_[slot]) * gainSmoothingCoeff_;
+            }
+            for (uint32_t slot = 0; slot < kStemGainCount; ++slot) {
+                const float target = stemGainTargets_[slot].load(std::memory_order_relaxed);
+                stemGainsSmoothed_[slot] += (target - stemGainsSmoothed_[slot]) * gainSmoothingCoeff_;
+            }
             float leftA = 0.0f;
             float rightA = 0.0f;
             float leftB = 0.0f;
             float rightB = 0.0f;
-            const bool hasA = deckA_.read(leftA, rightA);
-            const bool hasB = deckB_.read(leftB, rightB);
-            const float left = (hasA ? leftA * gainA : 0.0f) + (hasB ? leftB * gainB : 0.0f);
-            const float right = (hasA ? rightA * gainA : 0.0f) + (hasB ? rightB * gainB : 0.0f);
+            readDeckFrame(deckA_, 0U, leftA, rightA);
+            readDeckFrame(deckB_, kMaxStems, leftB, rightB);
+            const float left = (processDeckChannel(0U, 0U, leftA) * gainA) +
+                    (processDeckChannel(1U, 0U, leftB) * gainB);
+            const float right = (processDeckChannel(0U, 1U, rightA) * gainA) +
+                    (processDeckChannel(1U, 1U, rightB) * gainB);
             if (channels == 1) {
                 output[frame] = (left + right) * 0.5f;
             } else {
@@ -888,33 +1123,144 @@ public:
 private:
     static constexpr uint64_t kMagic = 0x444A415544494F31ULL;
 
+    void configureDsp() noexcept {
+        const float rate = static_cast<float>(std::max(1, outputSampleRate_));
+        const float lowCoefficient = onePoleCoefficient(kEqLowCrossoverHz, rate);
+        const float midCoefficient = onePoleCoefficient(kEqHighCrossoverHz, rate);
+        for (uint32_t deck = 0; deck < 2U; ++deck) {
+            for (uint32_t channel = 0; channel < 2U; ++channel) {
+                lowSplit_[deck][channel].setCoefficient(lowCoefficient);
+                midSplit_[deck][channel].setCoefficient(midCoefficient);
+            }
+        }
+        gainSmoothingCoeff_ = 1.0f - std::exp(-1.0f / (kGainSmoothingSeconds * rate));
+        for (auto& target : deckGainTargets_) target.store(1.0f, std::memory_order_release);
+        deckGainsSmoothed_.fill(1.0f);
+        for (auto& target : stemGainTargets_) target.store(1.0f, std::memory_order_release);
+        stemGainsSmoothed_.fill(1.0f);
+    }
+
+    uint64_t sourceStepFor(int32_t sourceSampleRate) const noexcept {
+        return static_cast<uint64_t>(std::max(
+                1.0, (static_cast<double>(sourceSampleRate) / outputSampleRate_) * kQ32));
+    }
+
+    // Solo se invoca desde el callback. Consume un frame de cada slot activo o de ninguno:
+    // la desalineación entre stems queda acotada a las carreras de flush, que el reset del
+    // seek vuelve a alinear.
+    bool readDeckFrame(DeckUnit& unit, uint32_t stemGainBase, float& left, float& right) noexcept {
+        const uint32_t count = unit.stemCount.load(std::memory_order_relaxed);
+        if (count == 0U || !unit.playing.load(std::memory_order_relaxed)) return false;
+        if (count == 1U) return unit.primary().readFrame(left, right);
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            if (!unit.slots[stem].readable()) return false;
+        }
+        float sumLeft = 0.0f;
+        float sumRight = 0.0f;
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            float stemLeft = 0.0f;
+            float stemRight = 0.0f;
+            if (!unit.slots[stem].readFrame(stemLeft, stemRight)) break;
+            const float gain = stemGainsSmoothed_[stemGainBase + stem];
+            sumLeft += stemLeft * gain;
+            sumRight += stemRight * gain;
+        }
+        left = sumLeft;
+        right = sumRight;
+        return true;
+    }
+
+    // Solo se invoca desde el callback: los estados de filtro y las ganancias suavizadas no
+    // necesitan sincronización adicional.
+    float processDeckChannel(uint32_t deck, uint32_t channel, float sample) noexcept {
+        const float low = lowSplit_[deck][channel].process(sample);
+        const float rest = sample - low;
+        const float mid = midSplit_[deck][channel].process(rest);
+        const float high = rest - mid;
+        const float* gains = &deckGainsSmoothed_[deck * kDeckGainSlots];
+        return ((low * gains[1]) + (mid * gains[2]) + (high * gains[3])) * gains[0];
+    }
+
     void startOutput() noexcept {
         if (!stream_ || outputStarted_.exchange(true, std::memory_order_acq_rel)) return;
         if (stream_->requestStart() != oboe::Result::OK) outputStarted_.store(false, std::memory_order_release);
     }
 
-    static void writeDeck(uint8_t* destination, const DeckDecoder& deck) noexcept {
-        const DeckSnapshotWire snapshot{
-                deck.trackId(),
-                deck.sourceFrame(),
-                deck.sourceFrameCount(),
-                deck.sourceSampleRate(),
-                deck.state(),
-                deck.isPlaying() ? 1U : 0U,
+    // La posición del deck avanza cuando el callback consume del ring, es decir, adelantada a
+    // lo audible por la latencia del sink (crítico con Bluetooth: 150-300 ms). Aquí se resta
+    // esa latencia para que la barra de la UI refleje lo que suena por el altavoz.
+    void writeDeck(uint8_t* destination, const DeckUnit& unit, uint32_t deckIndex, float latencyMs) const noexcept {
+        const DeckDecoder& primary = unit.primary();
+        const uint32_t count = unit.stemCount.load(std::memory_order_acquire);
+        const bool playing = unit.playing.load(std::memory_order_acquire) && primary.isPlaying();
+        int64_t sourceFrame = primary.sourceFrame();
+        if (playing && latencyMs > 0.0f) {
+            const int64_t latencyFrames = static_cast<int64_t>(
+                    (static_cast<double>(primary.sourceSampleRate()) * latencyMs) / 1000.0);
+            sourceFrame = std::max<int64_t>(0, sourceFrame - latencyFrames);
+        }
+        uint32_t state = kStateEmpty;
+        if (count > 0U) {
+            state = kStateReady;
+            for (uint32_t slot = 0; slot < count; ++slot) {
+                const uint32_t slotState = unit.slots[slot].state();
+                if (slotState == kStateError) {
+                    state = kStateError;
+                    break;
+                }
+                if (slotState != kStateReady) state = kStateLoading;
+            }
+        }
+        DeckSnapshotWire snapshot{
+                primary.trackId(),
+                sourceFrame,
+                primary.sourceFrameCount(),
+                primary.sourceSampleRate(),
+                state,
+                playing ? 1U : 0U,
+                count == kMaxStems ? 1U : 0U,
+                unit.presetOrdinal.load(std::memory_order_acquire),
+                {},
                 0U,
         };
+        const uint32_t gainBase = deckIndex * kMaxStems;
+        for (uint32_t stem = 0; stem < kMaxStems; ++stem) {
+            snapshot.stemGains[stem] = stemGainTargets_[gainBase + stem].load(std::memory_order_acquire);
+        }
         std::memcpy(destination, &snapshot, sizeof(snapshot));
     }
 
+    // Se invoca desde el hilo de polling (~30 Hz), nunca desde el callback de audio. Si el
+    // stream aún no arrancó o el cálculo falla, se conserva la última estimación válida.
+    void refreshOutputLatency() const noexcept {
+        if (!stream_ || !outputStarted_.load(std::memory_order_acquire)) return;
+        const oboe::ResultWithValue<double> latency = stream_->calculateLatencyMillis();
+        if (latency.error() != oboe::Result::OK) return;
+        const double millis = latency.value();
+        if (millis >= 0.0 && millis <= kMaxPlausibleLatencyMs) {
+            outputLatencyMs_.store(static_cast<float>(millis), std::memory_order_release);
+        }
+    }
+
+    static constexpr double kMaxPlausibleLatencyMs = 2000.0;
+
     mutable std::atomic<uint64_t> magic_{kMagic};
+    mutable std::atomic<float> outputLatencyMs_{0.0f};
     int32_t outputSampleRate_ = 48000;
     std::shared_ptr<oboe::AudioStream> stream_;
     std::atomic<bool> outputStarted_{false};
     std::atomic<float> crossfader_{0.5f};
     std::atomic<float> crossfadeGainA_{0.70710677f};
     std::atomic<float> crossfadeGainB_{0.70710677f};
-    DeckDecoder deckA_;
-    DeckDecoder deckB_;
+    std::array<std::atomic<float>, kDeckGainCount> deckGainTargets_{};
+    std::array<float, kDeckGainCount> deckGainsSmoothed_{};
+    std::array<std::atomic<float>, kStemGainCount> stemGainTargets_{};
+    std::array<float, kStemGainCount> stemGainsSmoothed_{};
+    float gainSmoothingCoeff_ = 0.05f;
+    OnePoleLowPass lowSplit_[2][2];
+    OnePoleLowPass midSplit_[2][2];
+    DeckUnit deckA_;
+    DeckUnit deckB_;
 };
 
 std::mutex gHandleMutex;
@@ -971,6 +1317,53 @@ Java_com_diego_dj_audio_engine_NativeAudioBridge_nativePrepareOriginal(
     NativeAudioEngine* engine = fromHandle(handle);
     if (engine == nullptr) return kInvalidHandle;
     return engine->prepare(static_cast<uint32_t>(deck), fd, offset, length, wire.trackId);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_diego_dj_audio_engine_NativeAudioBridge_nativePrepareStems(
+        JNIEnv* env,
+        jclass,
+        jlong handle,
+        jint deck,
+        jintArray fds,
+        jlongArray offsets,
+        jlongArray lengths,
+        jobject source) {
+    void* sourceAddress = nullptr;
+    jlong sourceCapacity = 0;
+    if (!readDirectBuffer(env, source, sourceAddress, sourceCapacity) ||
+            sourceCapacity < static_cast<jlong>(sizeof(SourceWire))) {
+        return kInvalidArgument;
+    }
+    SourceWire wire{};
+    std::memcpy(&wire, sourceAddress, sizeof(wire));
+    if (wire.abiVersion != kAbiVersion || wire.structSize < sizeof(SourceWire)) return kInvalidArgument;
+    if (fds == nullptr || offsets == nullptr || lengths == nullptr ||
+            env->GetArrayLength(fds) != static_cast<jsize>(kMaxStems) ||
+            env->GetArrayLength(offsets) != static_cast<jsize>(kMaxStems) ||
+            env->GetArrayLength(lengths) != static_cast<jsize>(kMaxStems)) {
+        return kInvalidArgument;
+    }
+    jint fdValues[kMaxStems] = {};
+    jlong offsetValues[kMaxStems] = {};
+    jlong lengthValues[kMaxStems] = {};
+    env->GetIntArrayRegion(fds, 0, static_cast<jsize>(kMaxStems), fdValues);
+    env->GetLongArrayRegion(offsets, 0, static_cast<jsize>(kMaxStems), offsetValues);
+    env->GetLongArrayRegion(lengths, 0, static_cast<jsize>(kMaxStems), lengthValues);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return kInvalidArgument;
+    }
+    static_assert(sizeof(jint) == sizeof(int32_t) && sizeof(jlong) == sizeof(int64_t),
+            "JNI primitive widths");
+    NativeAudioEngine* engine = fromHandle(handle);
+    if (engine == nullptr) return kInvalidHandle;
+    return engine->prepareStems(
+            static_cast<uint32_t>(deck),
+            reinterpret_cast<const int32_t*>(fdValues),
+            reinterpret_cast<const int64_t*>(offsetValues),
+            reinterpret_cast<const int64_t*>(lengthValues),
+            wire.trackId);
 }
 
 extern "C" JNIEXPORT jint JNICALL

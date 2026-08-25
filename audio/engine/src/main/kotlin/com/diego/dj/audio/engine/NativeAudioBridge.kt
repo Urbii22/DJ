@@ -18,6 +18,14 @@ internal object NativeAudioBridge {
         length: Long,
         source: ByteBuffer,
     ): Int
+    @JvmStatic external fun nativePrepareStems(
+        handle: Long,
+        deck: Int,
+        fds: IntArray,
+        offsets: LongArray,
+        lengths: LongArray,
+        source: ByteBuffer,
+    ): Int
     @JvmStatic external fun nativeCommitLoad(handle: Long, deck: Int): Int
     @JvmStatic external fun nativeEnqueueCommand(handle: Long, command: ByteBuffer): Int
     @JvmStatic external fun nativeSetParameter(handle: Long, parameterId: Int, value: Float, sequence: Long): Int
